@@ -11,6 +11,7 @@ import {
   missionShow,
   status,
   statusJson,
+  who,
 } from './commands.js';
 import { init, renderInit } from './init.js';
 import { parseRelayUrl, runMcpLocal, runMcpRelay } from './mcp.js';
@@ -60,6 +61,7 @@ Usage:
   avise mission show                         print the current mission
   avise mission set <goal> [--constraint X] [--non-goal Y]
   avise guard --agent <id> --file <path>     exit 0 if a held claim covers the file
+  avise who <path|kind:key> [--json]         who holds this file or scope right now
   avise arbitrate <conflict-id> --allow | --deny [--note <text>]
   avise doctor [--relay <url> --token <tok>] check the install, and say how to fix it
   avise team serve [--port <n>] [--host <a>] host a team, and print a join code
@@ -82,6 +84,7 @@ Options:
                 hints and your saved setups, for another tool to read. On
                 "avise status" it prints the snapshot as one JSON document,
                 times in epoch milliseconds, never coloured.
+                On "avise who" it prints the holders, times in epoch milliseconds.
   --with <id>   which agent "avise run" launches: claude or codex. Default: the
                 first one found on PATH. "avise agents" lists them.
   --cmd <cmd>   launch this command instead of a known agent. It gets the prompt
@@ -707,6 +710,25 @@ switch (command) {
           agent: values.agent as string,
           file: values.file as string,
           repoRoot: paths.repoRoot,
+        }),
+      ),
+    );
+    break;
+  }
+
+  case 'who': {
+    const target = positionals[1];
+    if (target === undefined || target.trim() === '' || positionals.length > 2) {
+      fail('who takes one path or kind:key', 'avise who src/payments/index.ts');
+    }
+    const paths = resolvePaths({ ...dbOpt });
+    emit(
+      withLedger((ledger) =>
+        who(ledger, {
+          target,
+          repoRoot: paths.repoRoot,
+          cwd: process.cwd(),
+          json: values.json === true,
         }),
       ),
     );
