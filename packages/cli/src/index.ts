@@ -6,6 +6,7 @@ export {
   missionShow,
   normalizeScopeArg,
   status,
+  statusJson,
   who,
   type ArbitrateOptions,
   type CommandOutput,
