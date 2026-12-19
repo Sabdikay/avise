@@ -23,7 +23,7 @@
 
 import { basename, dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 import { formatDuration } from '@avise/core';
 import type { Ledger, LedgerStatus, EventRow } from '@avise/ledger';
@@ -46,8 +46,36 @@ import { resolveTheme, themeNames, type Theme } from './ui/theme.js';
 import { Ui } from './ui/components.js';
 import { stdoutCapabilities } from './ui/capabilities.js';
 import { LineEditor } from './ui/editor.js';
-import { Fleet, describeAvailable } from './agents/fleet.js';
-import { BUILT_IN_AGENT_ROLES, builtInAgentRole, projectRoles, type AgentRoleId } from './agents/catalog.js';
+import { Fleet, MAX_SESSIONS, describeAvailable } from './agents/fleet.js';
+import type { TranscriptLine } from './agents/lines.js';
+import {
+  BUILT_IN_AGENT_ROLES,
+  builtInAgentRole,
+  projectRoles,
+  type AgentRoleId,
+  type BuiltInAgentRole,
+} from './agents/catalog.js';
+import {
+  EMPTY_LOGS,
+  EVENT_FACE,
+  logsPanel,
+  maxLogScroll,
+  nextTab,
+  LOG_TABS,
+  type LogsData,
+  type LogsState,
+  type LogTabId,
+} from './logsview.js';
+import {
+  autosavePath,
+  captureScene,
+  defaultScenePath,
+  describeScene,
+  loadScene,
+  saveScene,
+  SCENE_EXT,
+  type Scene,
+} from './scene.js';
 import {
   customRecipe,
   findOnPath,
@@ -102,6 +130,15 @@ export interface WatchSnapshot {
   readonly events: readonly EventRow[];
   /** Per-agent timestamp of the last `intent.done`, for the "done" mood. */
   readonly lastDoneAt: ReadonlyMap<string, number>;
+  /**
+   * The rows behind the logs panel: messages, hires, boundaries.
+   *
+   * Optional, and absent means empty rather than missing: a still frame, a
+   * test fixture and an older caller all built a snapshot before this
+   * existed, and none of them is wrong to leave it out. The panel is the
+   * only thing that reads it.
+   */
+  readonly logs?: LogsData;
 }
 
 export interface WatchViewState {
@@ -149,6 +186,14 @@ export interface WatchViewState {
    */
   readonly savedAgents: SavedAgentsState | null;
   /**
+   * The logs panel, when it is open, and which of its tabs.
+   *
+   * It holds its own scroll rather than reusing `scroll`: switching to the
+   * logs and back should not move the transcript a reader was in the middle
+   * of, and one shared number cannot remember two places.
+   */
+  readonly logs: LogsState | null;
+  /**
    * True once `q` has been pressed with agents still running.
    *
    * A second press confirms. Quitting takes live processes down with it,
@@ -159,6 +204,26 @@ export interface WatchViewState {
 }
 
 const EMPTY_FLEET: FleetSnapshot = Object.freeze({ cards: [], busy: 0, installed: 0 });
+
+/**
+ * This build's version, for the scene header.
+ *
+ * Read rather than hard-coded, for the reason bin.ts gives at length, but
+ * unlike bin.ts a failure here is not fatal: a scene whose header says
+ * 'unknown' is still a scene, and refusing to save someone's evening over a
+ * missing manifest field would be an absurd trade.
+ */
+function readAviseVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const v = (JSON.parse(raw) as { version?: unknown }).version;
+    return typeof v === 'string' && v.trim() !== '' ? v : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+const AVISE_VERSION = readAviseVersion();
 
 /**
  * A fresh view state.
@@ -184,6 +249,7 @@ export function baseState(now: number, patch: Partial<WatchViewState> = {}): Wat
     compose: null,
     launcher: null,
     savedAgents: null,
+    logs: null,
     confirmQuit: false,
     ...patch,
   };
@@ -659,25 +725,6 @@ function conflictsBlock(
   return out;
 }
 
-const EVENT_FACE: Readonly<Record<string, string>> = Object.freeze({
-  'agent.registered': 'joined',
-  'agent.token.issued': 'token',
-  'intent.status': 'status',
-  'intent.declared': 'declared',
-  'claim.granted': 'claimed',
-  'claim.denied': 'DENIED',
-  'claim.released': 'released',
-  'claim.expired': 'expired',
-  'conflict.detected': 'CONFLICT',
-  'conflict.resolved': 'resolved',
-  'decision.added': 'decided',
-  'intent.done': 'done',
-  'mission.set': 'mission',
-  'process.started': 'launched',
-  'process.exited': 'exited',
-  'process.reaped': 'REAPED',
-});
-
 function activityBlock(u: Ui, snap: WatchSnapshot, state: WatchViewState, limit: number): string[] {
   if (limit <= 0) return [];
   const names = new Map(snap.status.agents.map((a) => [a.id, a.name]));
@@ -706,8 +753,9 @@ function activityBlock(u: Ui, snap: WatchSnapshot, state: WatchViewState, limit:
 }
 
 const HELP: ReadonlyArray<readonly [string, string]> = Object.freeze([
-  ['P', 'start a project: brief -> orchestrator -> default fleet'],
+  ['P', 'start a project: brief -> orchestrator, which hires the rest'],
   ['n', 'add an Avise role or custom agent'],
+  ['ctrl+s', 'save this project as a .psf scene file'],
   ['s', 'open saved provider setups from the agent menu'],
   ['1 - 9', 'open that agent'],
   ['Tab', 'next agent'],
@@ -719,6 +767,7 @@ const HELP: ReadonlyArray<readonly [string, string]> = Object.freeze([
   ['↑ ↓ / j k', 'select a conflict, or scroll'],
   ['a', 'allow the selected conflict'],
   ['d', 'deny the selected conflict'],
+  ['l', 'logs: agent comms, activity, hires, boundaries'],
   ['m', 'the full mission'],
   ['t', 'next theme'],
   ['p', 'pets on / off'],
@@ -740,7 +789,7 @@ function footer(u: Ui, state: WatchViewState): string[] {
     return [
       u.border(u.g.h.repeat(u.width)),
       u.cut(
-        `  ${u.danger(u.bold('q again'))} ${u.muted('stops every running agent and closes this view.')}  ${u.muted('Any other key cancels.')}`,
+        `  ${u.danger(u.bold('q again'))} ${u.muted('stops every agent and closes this view.')}  ${u.bold('s')} ${u.muted('saves a .psf scene first.')}  ${u.muted('Any other key cancels.')}`,
         u.width,
       ),
     ];
@@ -770,6 +819,7 @@ function footer(u: Ui, state: WatchViewState): string[] {
         `${u.bold('Esc')}${u.muted(' board')}`,
         `${u.bold(sel)}${u.muted(' scroll')}`,
         `${u.bold('x')}${u.muted(' stop turn')}`,
+        `${u.bold('l')}${u.muted(' logs')}`,
         `${u.bold('Tab')}${u.muted(' next')}`,
         `${u.bold('t')}${u.muted(' theme')}`,
         `${u.bold('q')}${u.muted(' quit')}`,
@@ -782,6 +832,7 @@ function footer(u: Ui, state: WatchViewState): string[] {
         `${u.bold('1-9')}${u.muted(' open')}`,
         `${u.bold(sel)}${u.muted(' select')}`,
         `${u.bold('a')}${u.muted('/')}${u.bold('d')}${u.muted(' arbitrate')}`,
+        `${u.bold('l')}${u.muted(' logs')}`,
         `${u.bold('q')}${u.muted(' quit')}`,
         `${u.bold('m')}${u.muted(' mission')}`,
         `${u.bold('t')}${u.muted(' theme')}`,
@@ -828,6 +879,32 @@ export function frame(
     return fit(
       [...header(u, snap, state), ...pad1(body)],
       footer(u, state),
+      height,
+    );
+  }
+
+  // The logs, before mission and help: it is the only overlay here that
+  // scrolls and holds a selection, so a key pressed while it is open has to
+  // reach its handler rather than the generic "any key closes" path.
+  if (state.logs !== null) {
+    const top = [...header(u, snap, state), ''];
+    const bottom = [
+      u.border(u.g.h.repeat(u.width)),
+      u.cut(
+        `  ${u.bold('<- ->')}${u.muted(' / ')}${u.bold('Tab')}${u.muted(' log')}  ` +
+          `${u.bold(u.caps.unicode ? '↑↓' : 'jk')}${u.muted(' scroll')}  ` +
+          `${u.bold('g')}${u.muted(' newest')}  ` +
+          `${u.bold('l')}${u.muted(' / ')}${u.bold('Esc')}${u.muted(' close')}`,
+        u.width,
+      ),
+    ];
+    // Minus two for the panel's own border rows, which are chrome the body
+    // does not get to write in.
+    const room = Math.max(3, height - top.length - bottom.length - 2);
+    const body = logsPanel(u, snap.logs ?? EMPTY_LOGS, state.logs, state.now, room);
+    return fit(
+      [...top, ...u.panel(body, { title: 'logs', color: u.theme.brand })],
+      bottom,
       height,
     );
   }
@@ -989,6 +1066,45 @@ export function stillFrame(
   return frame(u, snap, baseState(now, { showPets: false, projectName }), 28, fleet);
 }
 
+/**
+ * The rows the logs panel draws.
+ *
+ * Every read is best-effort. These three tables arrived in schema 3, and a
+ * ledger file written by an older avise is a thing people will genuinely
+ * have on disk tomorrow morning: a view that refuses to open because one
+ * optional panel has nothing to show would be a worse bug than the missing
+ * panel. The panel says "nothing yet", which is also true.
+ *
+ * Messages are filtered by the project roster for the same reason the event
+ * feed is: two watch tabs on one ledger are two projects, and reading the
+ * other project's conversation here would be a surprise at best.
+ */
+function readLogs(
+  ledger: Ledger,
+  status: LedgerStatus,
+  visibleAgentIds?: ReadonlySet<string>,
+): LogsData {
+  const names = new Map(status.agents.map((a) => [a.id, a.name] as const));
+  const mine = (id: string | null): boolean =>
+    id === null || visibleAgentIds === undefined || visibleAgentIds.has(id);
+  const safely = <T,>(read: () => readonly T[]): readonly T[] => {
+    try {
+      return read();
+    } catch {
+      return [];
+    }
+  };
+  return {
+    messages: safely(() => ledger.messages(0, 400)).filter(
+      (m) => mine(m.fromAgentId) && mine(m.toAgentId),
+    ),
+    events: ledger.events(0).filter((e) => mine(e.actor === 'human' ? null : e.actor)).slice(-400),
+    requests: safely(() => ledger.agentRequests()).filter((r) => mine(r.requestedBy)),
+    boundaries: safely(() => ledger.boundaries()).filter((b) => mine(b.agentId)),
+    names,
+  };
+}
+
 function readSnapshot(ledger: Ledger, visibleAgentIds?: ReadonlySet<string>): WatchSnapshot {
   // Expire first: a view that shows a lapsed lease as held is lying, and the
   // expiry sweep is what the tools do on every call anyway.
@@ -1015,7 +1131,7 @@ function readSnapshot(ledger: Ledger, visibleAgentIds?: ReadonlySet<string>): Wa
   for (const e of events) {
     if (e.type === 'intent.done') lastDoneAt.set(e.actor, e.at);
   }
-  return { status, events, lastDoneAt };
+  return { status, events, lastDoneAt, logs: readLogs(ledger, status, visibleAgentIds) };
 }
 
 export interface RunWatchOptions {
@@ -1037,6 +1153,14 @@ export interface RunWatchOptions {
   readonly projectPage?: boolean;
   /** Sidecar roster containing only agents belonging to this project. */
   readonly projectRosterPath?: string;
+  /**
+   * Reopen a saved project instead of starting an empty one.
+   *
+   * The path to a `.psf`, which `avise open` resolves and this restores:
+   * the agents come back with their roles, settings, boundaries and
+   * transcripts, each reattached to the conversation it was having.
+   */
+  readonly scenePath?: string;
   /** Launch an agent as soon as the view opens. This is `avise run`. */
   readonly launch?: {
     readonly recipeId?: string;
@@ -1059,6 +1183,15 @@ export interface RunWatchOptions {
      */
     readonly fromSetupId?: string;
   };
+}
+
+/** An agent's name, or null if the row has gone. Never throws at a logger. */
+function safeAgentName(ledger: Ledger, agentId: string): string | null {
+  try {
+    return ledger.getAgent(agentId)?.name ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function loadProjectRoster(path: string | undefined): Set<string> | undefined {
@@ -1179,6 +1312,8 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     saveAs?: string;
     fromSetupId?: string;
     roleId?: AgentRoleId;
+    /** Reuse an existing agent name. Only a restore does this. */
+    name?: string;
   }): string | null => {
     let recipe: Recipe | null = null;
     let bin: string | null = null;
@@ -1221,11 +1356,13 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     const role = req.roleId === undefined ? null : builtInAgentRole(req.roleId);
     const result = fleet.spawn({
       recipe,
+      role,
       bin,
       trust: req.trust,
       auth: req.auth ?? 'inherit',
       model: req.model ?? null,
-      prompt: role === null ? req.prompt : `${role.prompt}\n\nProject brief / task:\n${req.prompt}`,
+      prompt: role === null || req.prompt.trim() === '' ? req.prompt : `${role.prompt}\n\nProject brief / task:\n${req.prompt}`,
+      ...(req.name !== undefined ? { name: req.name } : {}),
     });
     if (!result.ok) return result.error;
     const session = result.session;
@@ -1576,20 +1713,30 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     dirty = true;
   };
 
+  /**
+   * Start a project with one agent.
+   *
+   * It used to start with three, plus a coder for every keyword the brief
+   * happened to contain. That is a staffing decision made by a regular
+   * expression, taken before anyone knows what is being built, and paid for
+   * per token: the idea agent and the planner both opened by reading the
+   * same vague sentence the orchestrator was reading, and a brief with the
+   * word "database" in it bought a backend engineer sight unseen.
+   *
+   * So: the orchestrator, alone. It talks to the developer until the brief
+   * is real, hands it to a planner it asks for by name, reads the plan, and
+   * then hires against the plan rather than against the sentence. Growing
+   * the fleet is `request_agent`, and the pump below is what answers it.
+   *
+   * No mission is set here either. The mission used to be the raw brief with
+   * two boilerplate constraints bolted on, written before anyone had thought
+   * about it, and every agent then read it as if it were considered. The
+   * planner sets a real one once there is something to say.
+   */
   const startProject = (brief: string): string | null => {
     const provider = selectedProvider();
     if (provider === null) return hint ?? 'Install Codex, Claude Code, or another supported agent CLI first.';
-    const lower = brief.toLowerCase();
-    const roles = projectRoles({
-      frontend: /frontend|website|web app|ui|design|landing page|react|next\.js/.test(lower),
-      backend: /backend|api|server|database|auth|payments|queue/.test(lower),
-    });
-    ledger.setMission({
-      goal: brief,
-      constraints: ['All implementation changes must be declared and claimed through Avise.'],
-      nonGoals: ['Unrelated refactors and unapproved production changes.'],
-      author: 'orchestrator',
-    });
+    const roles = projectRoles();
     for (const role of roles) {
       const err = launch({
         recipeId: provider.recipe.id,
@@ -1601,6 +1748,180 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
       if (err !== null) return `${role.label}: ${err}`;
     }
     return null;
+  };
+
+  /**
+   * Launch the agents the fleet has asked for.
+   *
+   * The orchestrator cannot start a process — giving an agent that power is
+   * how a fleet grows without bound in the one dimension that costs real
+   * money — so it writes a request to the ledger and this answers it. Every
+   * hire is therefore a row with a reason attached, and "why are there five
+   * agents" has an answer that is not a guess.
+   *
+   * Refusals are recorded as decisions too, rather than left as a request
+   * that silently never happened: an orchestrator waiting on a colleague
+   * that was never launched would wait forever, so it is told.
+   */
+  const pumpAgentRequests = (): void => {
+    let pending;
+    try {
+      pending = ledger.pendingAgentRequests();
+    } catch {
+      return;
+    }
+    if (pending.length === 0) return;
+
+    const provider = selectedProvider() ?? available[0] ?? null;
+    for (const request of pending) {
+      const role: BuiltInAgentRole | null = builtInAgentRole(request.role);
+      if (role === null) {
+        ledger.decideAgentRequest(
+          request.id,
+          'declined',
+          `There is no "${request.role}" role. Ask for one of: ${BUILT_IN_AGENT_ROLES.map((r) => r.id).join(', ')}.`,
+        );
+        continue;
+      }
+      if (provider === null) {
+        ledger.decideAgentRequest(request.id, 'failed', hint ?? 'No agent CLI is on PATH here.');
+        continue;
+      }
+      if (fleet.size >= MAX_SESSIONS) {
+        // Left pending rather than declined: the ceiling is this view's, not
+        // the plan's, and the request becomes launchable the moment somebody
+        // closes an agent. Declining it would lose the orchestrator's
+        // reasoning for a reason that is temporary.
+        pendingNotice = {
+          text: `${role.label} was requested but ${MAX_SESSIONS} agents is the limit. Close one with X.`,
+          level: 'warn',
+        };
+        continue;
+      }
+
+      const err = launch({
+        recipeId: provider.recipe.id,
+        roleId: role.id,
+        prompt: request.prompt,
+        trust: role.defaultTrust,
+        auth: launchAuth,
+      });
+      if (err !== null) {
+        ledger.decideAgentRequest(request.id, 'failed', err);
+        pendingNotice = { text: `Could not hire ${role.label}: ${err}`, level: 'error' };
+        continue;
+      }
+      ledger.decideAgentRequest(request.id, 'launched', request.reason);
+      pendingNotice = { text: `Hired ${role.label}: ${request.reason}`, level: 'ok' };
+    }
+  };
+
+  // ------------------------------------------------------------ scene files
+  //
+  // Two mechanisms, because they answer two different fears.
+  //
+  // `ctrl+s` is the deliberate one: you have a fleet you like and you want a
+  // file you can keep, commit, or mail. It writes where you ask.
+  //
+  // The autosave is the undeliberate one, and it is the one that actually
+  // saves the evening. Nobody closes a terminal having first thought "I
+  // should preserve this"; they close it because it is midnight. So a scene
+  // is written continuously, next to the ledger, and the question on the way
+  // out is only where to *keep* it — never whether it still exists.
+
+  // ------------------------------------------------------------- comms log
+  //
+  // The ledger already holds every message, and it is the authoritative
+  // record. This is the other thing people mean by "logged": a file you can
+  // `tail -f` in a second window while the fleet works, without a database
+  // client and without the live view stealing your terminal.
+  //
+  // JSON lines, one message per line, append-only. Append-only matters more
+  // than it looks: a log that is rewritten is a log whose history you cannot
+  // trust, and the point of watching agents talk is to be able to go back
+  // afterwards and find the sentence where it went wrong.
+  const commsLogPath = join(cwd, '.avise', 'logs', 'comms.jsonl');
+  /** The newest message already written, so a poll appends only what is new. */
+  let lastLoggedMessageAt = 0;
+
+  const appendCommsLog = (): void => {
+    let fresh;
+    try {
+      fresh = ledger.messages(lastLoggedMessageAt, 200).filter((m) => m.sentAt > lastLoggedMessageAt);
+    } catch {
+      return;
+    }
+    if (fresh.length === 0) return;
+    const nameOf = (id: string | null): string =>
+      id === null ? '*' : (safeAgentName(ledger, id) ?? id.slice(0, 8));
+    const lines = fresh
+      .map((m) =>
+        JSON.stringify({
+          at: new Date(m.sentAt).toISOString(),
+          from: nameOf(m.fromAgentId),
+          to: nameOf(m.toAgentId),
+          kind: m.kind,
+          subject: m.subject,
+          body: m.body,
+        }),
+      )
+      .join('\n');
+    try {
+      mkdirSync(dirname(commsLogPath), { recursive: true });
+      appendFileSync(commsLogPath, `${lines}\n`, 'utf8');
+      lastLoggedMessageAt = fresh[fresh.length - 1]?.sentAt ?? lastLoggedMessageAt;
+    } catch {
+      // A log that cannot be written must not stop the fleet that is being
+      // logged. The ledger still has every message.
+    }
+  };
+
+  let lastAutosave = 0;
+  let sceneDirty = true;
+  /** Where the last explicit save went, so a second ctrl+s does not re-ask. */
+  let savedScenePath: string | null = null;
+
+  const buildScene = (): Scene =>
+    captureScene({
+      projectName: state.projectName ?? opts.projectName ?? basename(cwd),
+      cwd,
+      fleet,
+      ledger,
+      version: AVISE_VERSION,
+    });
+
+  /**
+   * Write the rolling autosave, at most every few seconds.
+   *
+   * Throttled because capturing a scene walks every transcript, and doing
+   * that at the poll rate would spend more time serialising the work than
+   * the agents spend doing it. Throttled rather than event-driven because
+   * the thing it is guarding against is an exit nobody announced: a save
+   * that only happens on a clean quit is a save that does not happen.
+   */
+  const autosave = (force = false): void => {
+    if (ledger.path === ':memory:') return;
+    const now = Date.now();
+    if (!force && (now - lastAutosave < 5000 || !sceneDirty)) return;
+    lastAutosave = now;
+    sceneDirty = false;
+    try {
+      saveScene(autosavePath(ledger.path), buildScene());
+    } catch {
+      // Autosaving is a courtesy. It must never be the reason the view dies,
+      // and it must never be the reason a quit hangs.
+    }
+  };
+
+  /** Write a scene where the user asked, and say so plainly. */
+  const saveSceneTo = (path: string): void => {
+    try {
+      saveScene(path, buildScene());
+      savedScenePath = path;
+      flash(`Saved to ${path}. Reopen it with: avise open "${path}"`, 'ok');
+    } catch (err) {
+      flash(`Could not save: ${(err as Error).message}`, 'error');
+    }
   };
 
   const closeLauncher = (): void => {
@@ -1667,7 +1988,85 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     return true;
   };
 
-  if (opts.projectPage) openLauncher(null, 'project');
+  /**
+   * Bring a saved project back.
+   *
+   * Each agent is launched with an empty prompt, which creates the session
+   * without starting a turn, and then reattached to its old conversation.
+   * Nothing is sent to any model until the developer sends something: a
+   * restore that woke four agents up and spent four turns reorienting them
+   * would charge for the privilege of opening a file.
+   *
+   * Agents that cannot be rebuilt are reported rather than skipped. "Three
+   * of your four agents came back" is something the developer has to know
+   * before they start giving instructions to a team that is missing someone.
+   */
+  const restoreScene = (scene: Scene): void => {
+    const problems: string[] = [];
+    let restored = 0;
+
+    for (const saved of scene.agents) {
+      const role = saved.roleId === null ? null : builtInAgentRole(saved.roleId);
+      const chosen = available.find((a) => a.recipe.id === saved.recipeId);
+      if (chosen === undefined && saved.command === null) {
+        problems.push(`${saved.name}: "${saved.recipeId}" is not on PATH here.`);
+        continue;
+      }
+
+      const err = launch({
+        ...(chosen !== undefined
+          ? { recipeId: chosen.recipe.id }
+          : { command: saved.command ?? '' }),
+        ...(role !== null ? { roleId: role.id } : {}),
+        // Empty: the session is created, no turn is started, and the first
+        // prompt the developer types resumes the real conversation.
+        prompt: '',
+        trust: saved.trust,
+        auth: saved.auth,
+        model: saved.model,
+        name: saved.name,
+      });
+      if (err !== null) {
+        problems.push(`${saved.name}: ${err}`);
+        continue;
+      }
+
+      const session = fleet.sessions()[fleet.size - 1];
+      session?.restore({
+        conversationId: saved.conversationId,
+        transcript: saved.transcript.map((l) => ({
+          kind: l.kind as TranscriptLine['kind'],
+          text: l.text,
+          at: l.at,
+          ...(l.label !== undefined ? { label: l.label } : {}),
+        })),
+        stats: { turns: saved.turns, costUsd: saved.costUsd, startedAt: saved.startedAt },
+      });
+      restored++;
+    }
+
+    if (scene.project.cwd !== cwd) {
+      problems.push(
+        `This scene was saved in ${scene.project.cwd}, and you have opened it in ${cwd}. ` +
+          'The agents will work on the files here, not the ones they remember.',
+      );
+    }
+
+    state = { ...state, projectName: scene.project.name };
+    if (problems.length > 0) {
+      flash(`Reopened ${restored} of ${scene.agents.length} agents. ${problems[0]}`, 'warn');
+      for (const p of problems.slice(1)) {
+        fleet.sessions()[0]?.note(p);
+      }
+    } else {
+      flash(
+        `Reopened ${describeScene(scene)} Send a prompt and each agent picks up where it left off.`,
+        'ok',
+      );
+    }
+    if (restored > 0) focusAgent(0, false);
+  };
+
 
 
   const focusAgent = (index: number, open: boolean): void => {
@@ -1960,10 +2359,10 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
           editor.commit();
           closeLauncher();
           focusAgent(0, true);
-          flash(`Project started with ${projectRoles({
-            frontend: /frontend|website|web app|ui|design|landing page|react|next\.js/i.test(prompt),
-            backend: /backend|api|server|database|auth|payments|queue/i.test(prompt),
-          }).length} coordinated roles.`, 'ok');
+          flash(
+            'Orchestrator started. It will ask you what it needs to know, then hire the rest of the team itself.',
+            'ok',
+          );
           return;
         }
 
@@ -2061,6 +2460,75 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
       return;
     }
 
+    // 2b. The logs panel, which has keys of its own.
+    //
+    // Ahead of the generic overlay handler below, because this is the one
+    // overlay where a keystroke means something: closing it on j would make
+    // a scrollable log unscrollable.
+    if (state.logs !== null) {
+      const logs = state.logs;
+      // The same arithmetic the renderer does, so a clamp here and a slice
+      // there agree about where the bottom is.
+      const room = Math.max(3, screen.rows - header(u, snap, state).length - 1 - 2 - 2);
+      const atMost = maxLogScroll(u, snap.logs ?? EMPTY_LOGS, logs, state.now, room);
+      const retab = (tab: LogTabId): void => {
+        // Scroll resets with the tab. Carrying row 60 of the event log into
+        // a comms log with four rows in it lands the reader on an empty
+        // screen and reads as a panel that is broken rather than scrolled.
+        state = { ...state, logs: { tab, scroll: 0 } };
+        dirty = true;
+      };
+      // `q` closes the panel here rather than the view, the way it does in
+      // the saved-agents list: in an overlay it is the key people reach for
+      // to back out, and quitting a fleet by backing out of a log would be
+      // an expensive surprise.
+      if (
+        k.name === 'escape' ||
+        k.name === 'ctrl-c' ||
+        (k.name === 'char' && (k.ch === 'l' || k.ch === 'q'))
+      ) {
+        state = { ...state, logs: null };
+        dirty = true;
+        return;
+      }
+      if (k.name === 'right' || k.name === 'tab') {
+        retab(nextTab(logs.tab, 1));
+        return;
+      }
+      if (k.name === 'left') {
+        retab(nextTab(logs.tab, -1));
+        return;
+      }
+      if (k.name === 'char' && k.ch >= '1' && k.ch <= '4') {
+        retab(LOG_TABS[Number(k.ch) - 1]!.id);
+        return;
+      }
+      if (k.name === 'up' || (k.name === 'char' && k.ch === 'k')) {
+        state = { ...state, logs: { ...logs, scroll: Math.min(atMost, logs.scroll + 1) } };
+        dirty = true;
+        return;
+      }
+      if (k.name === 'down' || (k.name === 'char' && k.ch === 'j')) {
+        state = { ...state, logs: { ...logs, scroll: Math.max(0, logs.scroll - 1) } };
+        dirty = true;
+        return;
+      }
+      if (k.name === 'char' && k.ch === 'g') {
+        state = { ...state, logs: { ...logs, scroll: 0 } };
+        dirty = true;
+        return;
+      }
+      if (k.name === 'char' && k.ch === 'G') {
+        state = { ...state, logs: { ...logs, scroll: atMost } };
+        dirty = true;
+        return;
+      }
+      // Ctrl-S still saves from anywhere, so it falls through. Everything
+      // else is swallowed: a stray letter should not close a log somebody
+      // is reading.
+      if (!(k.name === 'char' && k.ch === 's' && k.ctrl)) return;
+    }
+
     // 3. An overlay panel: any key closes it.
     if (state.showHelp || state.showMission) {
       state = { ...state, showHelp: false, showMission: false };
@@ -2068,15 +2536,38 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
       return;
     }
 
+    // 3b. Save the project, from anywhere.
+    //
+    // Bound before the quit handler, so it works while the quit prompt is
+    // up: "wait, let me keep this first" is exactly when people reach for
+    // it, and a shortcut that stops working at that moment is the one that
+    // loses the work.
+    if (k.name === 'char' && k.ch === 's' && k.ctrl) {
+      saveSceneTo(savedScenePath ?? defaultScenePath(cwd, state.projectName ?? basename(cwd)));
+      return;
+    }
+
     // 4. Quitting, which needs confirming when it would kill something.
     if (k.name === 'ctrl-c' || (k.name === 'char' && k.ch === 'q')) {
       const live = fleet.sessions().filter((s) => s.busy).length;
       if (live === 0 || state.confirmQuit) {
+        // Written unconditionally on the way out, whether or not anybody
+        // asked. This is the autosave, not the named scene: it costs a few
+        // milliseconds and it is the difference between closing a terminal
+        // and losing an evening.
+        autosave(true);
         quit();
         return;
       }
       state = { ...state, confirmQuit: true };
       dirty = true;
+      return;
+    }
+    // At the quit prompt, `s` saves a named scene and then goes.
+    if (state.confirmQuit && k.name === 'char' && k.ch === 's' && !k.ctrl) {
+      saveSceneTo(savedScenePath ?? defaultScenePath(cwd, state.projectName ?? basename(cwd)));
+      autosave(true);
+      quit();
       return;
     }
     if (state.confirmQuit) {
@@ -2092,6 +2583,15 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
     if (k.name === 'tab') {
       focusAgent(state.focus < 0 ? 0 : state.focus + 1, state.pane === 'agent');
+      return;
+    }
+    // Logs, from the board and from a transcript both. Reading an agent's
+    // output is exactly when you want to know what it was told by another
+    // agent, so needing to go back to the board first would be a step in
+    // the wrong direction.
+    if (k.name === 'char' && k.ch === 'l') {
+      state = { ...state, logs: { tab: 'comms', scroll: 0 } };
+      dirty = true;
       return;
     }
     if (k.name === 'char' && k.ch === 'n') {
@@ -2290,9 +2790,33 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     dirty = false;
   };
 
+  /**
+   * Save on the way out, however the way out happened.
+   *
+   * The clean quit is the easy case and it is not the one that loses work.
+   * These are the others: a Ctrl-Break, a `kill`, and — the one this is
+   * really for — closing the terminal window, which on Windows arrives as
+   * SIGHUP with a short budget before the process is killed regardless.
+   * There is no time to ask anything there, so nothing is asked: the scene
+   * is already on disk and this flushes the last few seconds of it.
+   *
+   * Deliberately not SIGINT: the view already handles Ctrl-C as a key, and
+   * a second handler would quit out from under the confirmation prompt.
+   */
+  const saveOnSignal = (): void => {
+    autosave(true);
+  };
+  process.once('SIGHUP', saveOnSignal);
+  process.once('SIGTERM', saveOnSignal);
+  if (process.platform === 'win32') process.once('SIGBREAK', saveOnSignal);
+
   tick = setInterval(draw, frameMs);
   poll = setInterval(() => {
     fleet.reconcile(ledger);
+    pumpAgentRequests();
+    appendCommsLog();
+    sceneDirty = true;
+    autosave();
     if (projectAgentIds !== undefined) {
       let changed = false;
       const diskRoster = loadProjectRoster(opts.projectRosterPath);
@@ -2318,6 +2842,18 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
   }, pollMs);
   if (opts.durationMs !== undefined) stopAt = setTimeout(quit, opts.durationMs);
+
+  if (opts.scenePath !== undefined) {
+    const loaded = loadScene(opts.scenePath);
+    if (loaded.ok) {
+      restoreScene(loaded.scene);
+      savedScenePath = opts.scenePath;
+    } else {
+      flash(loaded.error, 'error');
+    }
+  } else if (opts.projectPage) {
+    openLauncher(null, 'project');
+  }
 
   if (opts.launch !== undefined) {
     const err = launch(opts.launch);
