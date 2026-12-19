@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 import { openLedger, type Ledger } from '@avise/ledger';
-import { ensureDbDir, resolvePaths, serveHttp, serveStdio } from '@avise/server';
+import { ensureDbDir, resolvePaths } from '@avise/server';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { arbitrate, doctor, guard, missionSet, missionShow, status } from './commands.js';
 import { init, renderInit } from './init.js';
+import { parseRelayUrl, runMcpLocal, runMcpRelay } from './mcp.js';
 import { ui } from './ui/index.js';
 import { loadScene, SCENE_EXT } from './scene.js';
+import { checkRelay } from './relay-doctor.js';
+import { teamCode, teamJoin, teamLeave, teamServe, teamStatus } from './teamcmd.js';
+import { loadTeam, teamPath } from './team.js';
 import { runWatch } from './watch.js';
 import { describeAvailable } from './agents/fleet.js';
 import { BUILT_IN_AGENT_ROLES } from './agents/catalog.js';
@@ -36,7 +40,7 @@ import { join, relative } from 'node:path';
 const USAGE = `avise — coordination for parallel AI coding agents
 
 Usage:
-  avise init [--strict] [--db <path>]        create the ledger and write AVISE.md
+  avise init [--strict] [--db <path>]        detect agents, wire up MCP, write AVISE.md
   avise status                               agents, held scopes, open conflicts
   avise watch [--theme <name>] [--for <s>]   the same, live and redrawing
   avise dash [--port <n>] [--open]           the same in a browser, on loopback
@@ -49,8 +53,14 @@ Usage:
   avise mission set <goal> [--constraint X] [--non-goal Y]
   avise guard --agent <id> --file <path>     exit 0 if a held claim covers the file
   avise arbitrate <conflict-id> --allow | --deny [--note <text>]
-  avise doctor                               check the install, and say how to fix it
-  avise mcp [--http] [--db <path>]           local or team MCP bridge
+  avise doctor [--relay <url> --token <tok>] check the install, and say how to fix it
+  avise team serve [--port <n>] [--host <a>] host a team, and print a join code
+  avise team join <code>                     join a team somebody is hosting
+  avise team status                          the team this machine is in
+  avise team code                            print the join code again (host only)
+  avise team leave                           forget the team this machine joined
+  avise mcp [--db <path>]                    serve MCP over stdio, local ledger
+  avise mcp --relay <url> --token <tok>      the same, proxied to a relay
 
 Options:
   --theme <name> aurora, midnight, ember, daylight or clarity. Also $AVISE_THEME.
@@ -88,6 +98,9 @@ Options:
                 agent, model, trust and credential; the prompt is still yours.
                 Anything you also pass explicitly wins over the setup.
   --db <path>   ledger database. Default: $AVISE_DB, else <git-root>/.avise/ledger.db
+  --relay <url> coordinate through an "avise-server --http" relay instead of a
+                local ledger file. For "avise mcp" and "avise doctor".
+  --token <tok> the relay's join token, printed by the relay on startup.
   -h, --help    show this
   -v, --version show the version
 
@@ -104,10 +117,17 @@ end of a thirty-minute lease. That is the whole reason to launch agents through
 avise rather than beside it: nothing else can see both the process table and the
 claims at once.
 
-Agents reach avise through a single unified platform, which is built
-separately. The MCP server and the relay that used to serve them from here
-have been removed, so there is no transport in this CLI: these commands read
-and referee the ledger, and something else carries the calls to it.
+"avise mcp" is the MCP server. With no --relay it serves this repository's
+own ledger over stdio, which is what an agent on one machine needs; that is
+the command to put in an MCP client's config, and "avise init" writes it for
+the agents it finds.
+
+Across machines agents share a relay instead. "avise mcp --relay" serves the
+same tools over the same stdio, but proxies every call to the relay and keeps
+no ledger and no cache of its own — for agents whose MCP client cannot speak
+the HTTP transport. If the relay cannot be reached, its tools refuse — they
+never report "clear", because a write must not be approved by a referee that
+was not consulted.
 `;
 
 /**
@@ -169,6 +189,8 @@ try {
       allow: { type: 'boolean', default: false },
       deny: { type: 'boolean', default: false },
       note: { type: 'string' },
+      relay: { type: 'string' },
+      token: { type: 'string' },
       constraint: { type: 'string', multiple: true },
       'non-goal': { type: 'string', multiple: true },
       author: { type: 'string' },
@@ -187,7 +209,9 @@ try {
       port: { type: 'string' },
       host: { type: 'string' },
       http: { type: 'boolean', default: false },
-      token: { type: 'string' },
+      'public-url': { type: 'string' },
+      'join-token': { type: 'string' },
+      name: { type: 'string' },
       open: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
@@ -244,22 +268,6 @@ function emit(result: { text: string; code: number }): never {
 }
 
 switch (command) {
-  case 'mcp':
-    if (values.http === true) {
-      if (values.token === undefined) fail('mcp --http requires --token');
-      const port = values.port === undefined ? 7391 : Number(values.port);
-      if (!Number.isInteger(port) || port <= 0 || port > 65535) fail(`invalid --port "${values.port}"`);
-      await serveHttp({
-        token: values.token,
-        port,
-        ...(values.host !== undefined ? { host: values.host } : {}),
-        ...(values.db !== undefined ? { dbPath: values.db } : {}),
-      });
-    } else {
-      await serveStdio(values.db);
-    }
-    break;
-
   case 'init': {
     const result = init({ ...dbOpt, strict: values.strict === true });
     process.stdout.write(`${renderInit(result, values.strict === true)}\n`);
@@ -715,8 +723,118 @@ switch (command) {
     break;
   }
 
+  case 'mcp': {
+    // No --relay is the single-machine case, not a mistake: serve this
+    // repository's own ledger. Requiring a relay here meant `avise mcp`
+    // failed outright, and sent someone coordinating two agents on one
+    // laptop off to stand up a server they do not need.
+    if (values.relay === undefined) {
+      if (values.token !== undefined) {
+        fail(
+          '--token has no meaning without --relay',
+          'The token authenticates the network hop to a relay. Local stdio ' +
+            'carries no credential: the process boundary is the credential.',
+        );
+      }
+      // Never `emit`: stdout belongs to the MCP protocol from here on.
+      // A machine that has joined a team coordinates through it. Requiring
+      // --relay here as well would mean every agent config on every machine
+      // carried the relay address and its token, which is the hand-passing
+      // "avise team join" exists to end -- and the first time one of them was
+      // missed, that agent would coordinate with nobody and be told its scopes
+      // were free.
+      const joined = loadTeam(teamPath(resolvePaths({ ...dbOpt }).aviseDir));
+      if (joined !== null) {
+        await runMcpRelay({ url: joined.url, token: joined.token });
+        break;
+      }
+      await runMcpLocal(dbOpt);
+      break;
+    }
+    const relay = parseRelayUrl(values.relay);
+    if ('error' in relay) fail(relay.error, relay.hint);
+    const token = (values.token ?? '').trim();
+    if (token === '') {
+      fail(
+        'mcp needs --token <tok>',
+        'The relay prints a join token on startup. Pass it here; the per-agent ' +
+          'token register_agent returns is adopted for every later call.',
+      );
+    }
+    // Never `emit`: stdout belongs to the MCP protocol from here on, and this
+    // call does not return until the agent disconnects.
+    await runMcpRelay({ url: relay.url, token });
+    break;
+  }
+
+  case 'team': {
+    const sub = positionals[1] ?? 'status';
+    switch (sub) {
+      case 'serve': {
+        const port = values.port === undefined ? 7391 : Number(values.port);
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+          fail(`invalid --port "${values.port}"`, 'Give a port between 1 and 65535.');
+        }
+        // Never returns: it holds the socket until interrupted.
+        await teamServe({
+          port,
+          ...(values.host !== undefined ? { host: values.host } : {}),
+          ...(values.db !== undefined ? { db: values.db } : {}),
+          ...(values.name !== undefined ? { name: values.name } : {}),
+          ...(values['join-token'] !== undefined ? { joinToken: values['join-token'] } : {}),
+          ...(values['public-url'] !== undefined ? { publicUrl: values['public-url'] } : {}),
+        });
+        break;
+      }
+      case 'join': {
+        const code = positionals[2];
+        if (code === undefined || code.trim() === '') {
+          fail(
+            'avise team join needs the code',
+            'Paste the code the host printed, which starts with "avise1_".',
+          );
+        }
+        emit(await teamJoin(code, dbOpt));
+        break;
+      }
+      case 'status':
+        emit(await teamStatus(dbOpt));
+        break;
+      case 'code':
+        emit(teamCode(dbOpt));
+        break;
+      case 'leave':
+        emit(teamLeave(dbOpt));
+        break;
+      default:
+        fail(
+          `unknown "avise team" subcommand "${sub}"`,
+          'It takes: serve, join, status, code, leave.',
+        );
+    }
+    break;
+  }
 
   case 'doctor': {
+    // With a relay configured there is no local ledger, and there is not
+    // supposed to be one: opening or creating a file here would invent local
+    // state for a mode whose whole point is not having any.
+    if (values.relay !== undefined) {
+      const relay = parseRelayUrl(values.relay);
+      if ('error' in relay) fail(relay.error, relay.hint);
+      const token = (values.token ?? '').trim();
+      if (token === '') {
+        fail(
+          'doctor --relay needs --token <tok>',
+          'Without a token the relay cannot be asked anything, so auth and clock skew ' +
+            'cannot be checked. The relay prints a join token on startup.',
+        );
+      }
+      const checks = await checkRelay({ url: relay.url, token });
+      emit(doctor(null, null, { ...dbOpt, relay: { url: relay.url, checks } }, ui()));
+      break;
+    }
+
     const paths = resolvePaths({ ...dbOpt });
     ensureDbDir(paths.dbPath);
     let ledger: Ledger | null = null;
