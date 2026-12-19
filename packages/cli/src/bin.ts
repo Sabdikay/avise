@@ -1,45 +1,54 @@
 #!/usr/bin/env node
 import { openLedger, type Ledger } from '@avise/ledger';
-import { ensureDbDir, resolvePaths } from '@avise/server';
-import { readFileSync } from 'node:fs';
+import { ensureDbDir, resolvePaths, serveHttp, serveStdio } from '@avise/server';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { arbitrate, doctor, guard, missionSet, missionShow, status } from './commands.js';
 import { init, renderInit } from './init.js';
-import { parseRelayUrl, runMcpLocal, runMcpRelay } from './mcp.js';
 import { ui } from './ui/index.js';
-import { checkRelay } from './relay-doctor.js';
 import { runWatch } from './watch.js';
 import { describeAvailable } from './agents/fleet.js';
+import { BUILT_IN_AGENT_ROLES } from './agents/catalog.js';
+import { BUILT_IN_SKILLS } from './agents/skills.js';
 import {
   AUTH_MODES,
   describeAuth,
   describeTrust,
   isAuth,
   isTrust,
+  recipeById,
   TRUST_LEVELS,
   type Auth,
   type Trust,
 } from './agents/recipes.js';
+import {
+  describeProfile,
+  findProfile,
+  loadProfiles,
+  profilesPath,
+  saveProfiles,
+} from './agents/profiles.js';
+import { setups } from './setups.js';
 import { dashBanner, dashJson, openInBrowser, parsePort, untilInterrupted } from './dash.js';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 const USAGE = `avise — coordination for parallel AI coding agents
 
 Usage:
-  avise init [--strict] [--db <path>]        detect agents, wire up MCP, write AVISE.md
+  avise init [--strict] [--db <path>]        create the ledger and write AVISE.md
   avise status                               agents, held scopes, open conflicts
   avise watch [--theme <name>] [--for <s>]   the same, live and redrawing
   avise dash [--port <n>] [--open]           the same in a browser, on loopback
   avise run "<prompt>" [--with <agent>]      launch an agent here, and watch it
-  avise agents                               which agent CLIs avise can launch
+  avise agents                               agent CLIs on PATH, and your saved setups
+  avise skills                               list built-in skills and trust requirements
+  avise setups [list]                        list, inspect, rename or remove saved setups
   avise mission show                         print the current mission
   avise mission set <goal> [--constraint X] [--non-goal Y]
   avise guard --agent <id> --file <path>     exit 0 if a held claim covers the file
   avise arbitrate <conflict-id> --allow | --deny [--note <text>]
-  avise doctor [--relay <url> --token <tok>] check the install, and say how to fix it
-  avise mcp [--db <path>]                    serve MCP over stdio, local ledger
-  avise mcp --relay <url> --token <tok>      the same, proxied to a relay
+  avise doctor                               check the install, and say how to fix it
+  avise mcp [--http] [--db <path>]           local or team MCP bridge
 
 Options:
   --theme <name> aurora, midnight, ember, daylight or clarity. Also $AVISE_THEME.
@@ -48,7 +57,9 @@ Options:
                 one. It binds 127.0.0.1 and refuses any other host.
   --open        have "avise dash" open your browser too.
   --json        have "avise dash" print one line of JSON instead of a banner,
-                for a program that starts it. Includes the token.
+                for a program that starts it. Includes the token. On
+                "avise agents" it prints the installed agents, their model
+                hints and your saved setups, for another tool to read.
   --with <id>   which agent "avise run" launches: claude or codex. Default: the
                 first one found on PATH. "avise agents" lists them.
   --cmd <cmd>   launch this command instead of a known agent. It gets the prompt
@@ -64,10 +75,16 @@ Options:
                                 account. An ANTHROPIC_API_KEY left in a shell
                                 profile otherwise wins silently, and is billed.
   --model <m>   the model to pass the agent, if it takes one.
+  --project-name <name>  label this watch tab and its project state.
+  --project-page          open directly into the new-project brief screen.
+  --save-as <n> remember this launch as a reusable setup called <n>: the agent,
+                the model, the trust level and the credential, but never the
+                prompt. "avise agents" lists them; --as launches one.
+  --as <name>   launch one of the setups saved in .avise/agents.json, which the
+                live view's launcher writes when you name one. It supplies the
+                agent, model, trust and credential; the prompt is still yours.
+                Anything you also pass explicitly wins over the setup.
   --db <path>   ledger database. Default: $AVISE_DB, else <git-root>/.avise/ledger.db
-  --relay <url> coordinate through an "avise-server --http" relay instead of a
-                local ledger file. For "avise mcp" and "avise doctor".
-  --token <tok> the relay's join token, printed by the relay on startup.
   -h, --help    show this
   -v, --version show the version
 
@@ -84,17 +101,10 @@ end of a thirty-minute lease. That is the whole reason to launch agents through
 avise rather than beside it: nothing else can see both the process table and the
 claims at once.
 
-"avise mcp" is the MCP server. With no --relay it serves this repository's
-own ledger over stdio, which is what an agent on one machine needs; that is
-the command to put in an MCP client's config, and "avise init" writes it for
-the agents it finds.
-
-Across machines agents share a relay instead. "avise mcp --relay" serves the
-same tools over the same stdio, but proxies every call to the relay and keeps
-no ledger and no cache of its own — for agents whose MCP client cannot speak
-the HTTP transport. If the relay cannot be reached, its tools refuse — they
-never report "clear", because a write must not be approved by a referee that
-was not consulted.
+Agents reach avise through a single unified platform, which is built
+separately. The MCP server and the relay that used to serve them from here
+have been removed, so there is no transport in this CLI: these commands read
+and referee the ledger, and something else carries the calls to it.
 `;
 
 /**
@@ -156,8 +166,6 @@ try {
       allow: { type: 'boolean', default: false },
       deny: { type: 'boolean', default: false },
       note: { type: 'string' },
-      relay: { type: 'string' },
-      token: { type: 'string' },
       constraint: { type: 'string', multiple: true },
       'non-goal': { type: 'string', multiple: true },
       author: { type: 'string' },
@@ -165,10 +173,17 @@ try {
       for: { type: 'string' },
       with: { type: 'string' },
       cmd: { type: 'string' },
+      as: { type: 'string' },
+      'save-as': { type: 'string' },
       trust: { type: 'string' },
       auth: { type: 'string' },
       model: { type: 'string' },
+      'project-name': { type: 'string' },
+      'project-page': { type: 'boolean', default: false },
       port: { type: 'string' },
+      host: { type: 'string' },
+      http: { type: 'boolean', default: false },
+      token: { type: 'string' },
       open: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
@@ -225,6 +240,22 @@ function emit(result: { text: string; code: number }): never {
 }
 
 switch (command) {
+  case 'mcp':
+    if (values.http === true) {
+      if (values.token === undefined) fail('mcp --http requires --token');
+      const port = values.port === undefined ? 7391 : Number(values.port);
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) fail(`invalid --port "${values.port}"`);
+      await serveHttp({
+        token: values.token,
+        port,
+        ...(values.host !== undefined ? { host: values.host } : {}),
+        ...(values.db !== undefined ? { dbPath: values.db } : {}),
+      });
+    } else {
+      await serveStdio(values.db);
+    }
+    break;
+
   case 'init': {
     const result = init({ ...dbOpt, strict: values.strict === true });
     process.stdout.write(`${renderInit(result, values.strict === true)}\n`);
@@ -238,7 +269,62 @@ switch (command) {
 
   case 'agents': {
     const { available, hint } = describeAvailable();
+    const savedForAgents = loadProfiles(
+      profilesPath(join(resolvePaths({ ...dbOpt }).repoRoot, '.avise')),
+    );
+
+    // One machine-readable listing, so another surface -- the VS Code
+    // extension's launch picker -- can ask the same five questions without
+    // growing its own copy of the recipe table and its own parser for
+    // agents.json. A second parser for one file is a second answer waiting
+    // to disagree with the first.
+    if (values.json === true) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            builtInRoles: BUILT_IN_AGENT_ROLES.map((role) => ({
+              id: role.id,
+              label: role.label,
+              kind: role.kind,
+              description: role.description,
+              skills: role.skills,
+              spawn: role.spawn,
+              defaultTrust: role.defaultTrust,
+              canWrite: role.canWrite,
+            })),
+            installed: available.map((a) => ({
+              id: a.recipe.id,
+              label: a.recipe.label,
+              bin: a.bin,
+              fidelity: a.recipe.fidelity,
+              modelHints: a.recipe.modelHints,
+              canUseSubscription: a.recipe.subscriptionLogin !== null,
+            })),
+            saved: savedForAgents.map((profile) => ({
+              name: profile.name,
+              detail: describeProfile(profile, (id) => recipeById(id)?.label ?? null),
+              note: profile.note,
+              trust: profile.trust,
+              uses: profile.uses,
+            })),
+            trust: TRUST_LEVELS.map((t) => ({ id: t, describe: describeTrust(t) })),
+            auth: AUTH_MODES.map((a) => ({ id: a, describe: describeAuth(a) })),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      process.exit(0);
+    }
+
     const out: string[] = [];
+    out.push('avise built-in agent roles:');
+    for (const role of BUILT_IN_AGENT_ROLES) {
+      const mode = role.spawn === 'user' ? 'add from menu' : `auto · ${role.spawn}`;
+      out.push(`  ${role.id.padEnd(20)} ${role.label} · ${mode}`);
+      out.push(`                       ${role.description}`);
+    }
+    out.push('');
     if (available.length === 0) {
       out.push(hint ?? 'No agent CLI was found on PATH.');
     } else {
@@ -251,11 +337,57 @@ switch (command) {
       out.push('');
       out.push(`  avise run "<prompt>" --with ${available[0]!.recipe.id}`);
     }
+
+    // The setups come second, because they are a shortcut for the thing
+    // above and meaningless without it.
+    const saved = savedForAgents;
+    if (saved.length > 0) {
+      out.push('');
+      out.push('Setups you have saved here:');
+      for (const profile of saved) {
+        out.push(`  ${profile.name}`);
+        out.push(`    ${describeProfile(profile, (id) => recipeById(id)?.label ?? null)}`);
+        if (profile.note !== null) out.push(`    "${profile.note}"`);
+      }
+      out.push('');
+      out.push(`  avise run "<prompt>" --as "${saved[0]!.name}"`);
+    }
     out.push('');
     out.push('Trust levels for --trust:');
     for (const t of TRUST_LEVELS) out.push(`  ${t.padEnd(6)} ${describeTrust(t)}`);
     process.stdout.write(`${out.join('\n')}\n`);
     process.exit(0);
+    break;
+  }
+
+  case 'skills': {
+    if (values.json === true) {
+      process.stdout.write(`${JSON.stringify(BUILT_IN_SKILLS, null, 2)}\n`);
+      process.exit(0);
+    }
+    const out = ['avise built-in skills:'];
+    for (const skill of BUILT_IN_SKILLS) {
+      out.push(`  ${skill.id.padEnd(24)} ${skill.label} · requires ${skill.requiredTrust}`);
+      out.push(`                           ${skill.description}`);
+    }
+    process.stdout.write(`${out.join('\n')}\n`);
+    process.exit(0);
+    break;
+  }
+
+  case 'setups': {
+    const paths = resolvePaths({ ...dbOpt });
+    const result = setups(positionals.slice(1), {
+      repoRoot: paths.repoRoot,
+      json: values.json === true,
+      now: Date.now(),
+    }, ui());
+    if (result.next !== undefined) {
+      const path = profilesPath(join(paths.repoRoot, '.avise'));
+      const saveError = saveProfiles(path, result.next);
+      if (saveError !== null) emit({ code: 1, text: `ERROR  ${saveError}` });
+    }
+    emit(result);
     break;
   }
 
@@ -312,6 +444,47 @@ switch (command) {
       );
     }
 
+    // A saved setup, if one was named. Resolved before the flags are read
+    // so an explicit flag can override it: "the setup, but with sonnet" is
+    // the normal way a saved thing gets used, and a setup that could not be
+    // overridden would be a worse version of typing the flags out.
+    const savedPath = profilesPath(join(paths.repoRoot, '.avise'));
+    let fromSetup = null;
+    if (values['save-as'] !== undefined) {
+      if (command === 'watch') {
+        fail(
+          '--save-as remembers an agent being launched, and watch launches none.',
+          'Did you mean: avise run "<prompt>" --save-as "<name>"?',
+        );
+      }
+      if (values['save-as'].trim() === '') {
+        fail('--save-as needs a name', 'avise run "..." --save-as "backend refactorer"');
+      }
+    }
+    if (values.as !== undefined) {
+      if (command === 'watch') {
+        fail(
+          '--as names an agent setup to launch, and watch launches none.',
+          'Did you mean: avise run "<prompt>" --as "<name>"?',
+        );
+      }
+      const all = loadProfiles(savedPath);
+      fromSetup = findProfile(all, values.as);
+      if (fromSetup === null) {
+        fail(
+          all.length === 0
+            ? `no agent setups are saved in ${savedPath}`
+            : `no saved setup called "${values.as}"`,
+          all.length === 0
+            ? 'Save one by naming it in the launcher: avise watch, then n.'
+            : `Saved here: ${all.map((x) => x.name).join(', ')}`,
+        );
+      }
+      // The setup only fills in what was not asked for explicitly.
+      if (values.trust === undefined) trust = fromSetup.trust;
+      if (values.auth === undefined) auth = fromSetup.auth;
+    }
+
     const prompt = positionals.slice(1).join(' ').trim();
     if (command === 'run' && prompt === '' && values.cmd === undefined) {
       fail(
@@ -326,19 +499,21 @@ switch (command) {
       );
     }
 
-    // The MCP config avise wrote, if it is there. Handing it to the child
-    // is what gives a launched agent the avise tools without the user
-    // having to configure anything -- and an agent without them is an
-    // agent this view can watch but not referee.
-    const mcpCandidate = join(paths.repoRoot, '.mcp.json');
-    const mcpConfig = existsSync(mcpCandidate) ? mcpCandidate : null;
+    // Generate a private, absolute config for this installation. It is
+    // deliberately kept under .avise rather than trusting a hand-edited
+    // project .mcp.json: the latter may point at an old package, a different
+    // machine, or a path mangled by a shell/editor encoding conversion.
+    const mcpConfig = ensureLocalMcpConfig(paths);
 
     try {
       await runWatch({
         ledger: watchLedger,
         cwd: paths.repoRoot,
         mcpConfig,
+        ...(paths.dbPath === ':memory:' ? {} : { projectRosterPath: `${paths.dbPath}.agents.json` }),
         ...(values.theme !== undefined ? { theme: values.theme } : {}),
+        ...(values['project-name'] !== undefined ? { projectName: values['project-name'] } : {}),
+        ...(values['project-page'] === true ? { projectPage: true } : {}),
         ...(secs !== undefined ? { durationMs: secs * 1000 } : {}),
         ...(command === 'run'
           ? {
@@ -346,9 +521,25 @@ switch (command) {
                 prompt,
                 trust,
                 auth,
-                ...(values.with !== undefined ? { recipeId: values.with } : {}),
-                ...(values.cmd !== undefined ? { command: values.cmd } : {}),
-                ...(values.model !== undefined ? { model: values.model } : {}),
+                ...(values.with !== undefined
+                  ? { recipeId: values.with }
+                  : fromSetup?.recipeId != null
+                    ? { recipeId: fromSetup.recipeId }
+                    : {}),
+                ...(values.cmd !== undefined
+                  ? { command: values.cmd }
+                  : fromSetup?.command != null
+                    ? { command: fromSetup.command }
+                    : {}),
+                ...(values.model !== undefined
+                  ? { model: values.model }
+                  : fromSetup?.model != null
+                    ? { model: fromSetup.model }
+                    : {}),
+                ...(values['save-as'] !== undefined
+                  ? { saveAs: values['save-as'] }
+                  : {}),
+                ...(fromSetup !== null ? { fromSetupId: fromSetup.id } : {}),
               },
             }
           : {}),
@@ -495,59 +686,8 @@ switch (command) {
     break;
   }
 
-  case 'mcp': {
-    // No --relay is the single-machine case, not a mistake: serve this
-    // repository's own ledger. Requiring a relay here meant `avise mcp`
-    // failed outright, and sent someone coordinating two agents on one
-    // laptop off to stand up a server they do not need.
-    if (values.relay === undefined) {
-      if (values.token !== undefined) {
-        fail(
-          '--token has no meaning without --relay',
-          'The token authenticates the network hop to a relay. Local stdio ' +
-            'carries no credential: the process boundary is the credential.',
-        );
-      }
-      // Never `emit`: stdout belongs to the MCP protocol from here on.
-      await runMcpLocal(dbOpt);
-      break;
-    }
-    const relay = parseRelayUrl(values.relay);
-    if ('error' in relay) fail(relay.error, relay.hint);
-    const token = (values.token ?? '').trim();
-    if (token === '') {
-      fail(
-        'mcp needs --token <tok>',
-        'The relay prints a join token on startup. Pass it here; the per-agent ' +
-          'token register_agent returns is adopted for every later call.',
-      );
-    }
-    // Never `emit`: stdout belongs to the MCP protocol from here on, and this
-    // call does not return until the agent disconnects.
-    await runMcpRelay({ url: relay.url, token });
-    break;
-  }
 
   case 'doctor': {
-    // With a relay configured there is no local ledger, and there is not
-    // supposed to be one: opening or creating a file here would invent local
-    // state for a mode whose whole point is not having any.
-    if (values.relay !== undefined) {
-      const relay = parseRelayUrl(values.relay);
-      if ('error' in relay) fail(relay.error, relay.hint);
-      const token = (values.token ?? '').trim();
-      if (token === '') {
-        fail(
-          'doctor --relay needs --token <tok>',
-          'Without a token the relay cannot be asked anything, so auth and clock skew ' +
-            'cannot be checked. The relay prints a join token on startup.',
-        );
-      }
-      const checks = await checkRelay({ url: relay.url, token });
-      emit(doctor(null, null, { ...dbOpt, relay: { url: relay.url, checks } }, ui()));
-      break;
-    }
-
     const paths = resolvePaths({ ...dbOpt });
     ensureDbDir(paths.dbPath);
     let ledger: Ledger | null = null;
@@ -567,4 +707,24 @@ switch (command) {
 
   default:
     fail(`unknown command "${command}"`, 'Run `avise --help` for the available commands.');
+}
+
+function ensureLocalMcpConfig(paths: ReturnType<typeof resolvePaths>): string {
+  ensureDbDir(paths.dbPath);
+  const configPath = join(paths.aviseDir, 'mcp.json');
+  const dbArgument = relative(paths.repoRoot, paths.dbPath) || paths.dbPath;
+  const config = {
+    mcpServers: {
+      avise: {
+        // Invoke Node directly instead of an npm .cmd shim. MCP clients use
+        // CreateProcess-style spawning, where a .cmd file is not executable.
+        // The installed package's argv[1] is under npm's global directory;
+        // the ledger remains relative so non-ASCII repository paths are safe.
+        command: process.execPath,
+        args: [process.argv[1] ?? 'avise', 'mcp', '--db', dbArgument],
+      },
+    },
+  };
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  return configPath;
 }

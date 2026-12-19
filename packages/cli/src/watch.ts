@@ -21,6 +21,10 @@
  * animating at the data rate would stutter.
  */
 
+import { basename, dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+
 import { formatDuration } from '@avise/core';
 import type { Ledger, LedgerStatus, EventRow } from '@avise/ledger';
 
@@ -43,30 +47,53 @@ import { Ui } from './ui/components.js';
 import { stdoutCapabilities } from './ui/capabilities.js';
 import { LineEditor } from './ui/editor.js';
 import { Fleet, describeAvailable } from './agents/fleet.js';
+import { BUILT_IN_AGENT_ROLES, builtInAgentRole, projectRoles, type AgentRoleId } from './agents/catalog.js';
 import {
   customRecipe,
   findOnPath,
   splitCommand,
   authWarning,
+  describeAuth,
+  overridingAuthVars,
+  recipeById,
+  AUTH_MODES,
   TRUST_LEVELS,
   type Auth,
   type Recipe,
   type Trust,
 } from './agents/recipes.js';
 import {
+  describeProfile,
+  findProfile,
+  forgetProfile,
+  loadProfiles,
+  noteFromPrompt,
+  profilesPath,
+  rememberProfile,
+  saveProfiles,
+  touchProfile,
+  type AgentProfile,
+} from './agents/profiles.js';
+import {
   agentPaneHeader,
   composerBar,
   emptyFleet,
   fleetBlock,
   launcherPanel,
+  launchFields,
   processMood,
   projectFleet,
+  savedAgentsPanel,
   transcriptRows,
   type AgentCard,
   type ComposeState,
   type FleetSnapshot,
   type FleetViewState,
+  type LaunchField,
+  type LauncherProvider,
+  type LauncherOption,
   type LauncherState,
+  type SavedAgentsState,
 } from './fleetview.js';
 
 /** Everything the view draws, gathered in one read so the frame is coherent. */
@@ -78,6 +105,8 @@ export interface WatchSnapshot {
 }
 
 export interface WatchViewState {
+  /** Human-readable project identity shown in the top bar. */
+  readonly projectName?: string;
   /** Index into the open-conflict list, or -1 for nothing selected. */
   readonly selected: number;
   readonly showPets: boolean;
@@ -110,6 +139,15 @@ export interface WatchViewState {
   readonly compose: ComposeState | null;
   /** The launcher, when an agent is being started. */
   readonly launcher: LauncherState | null;
+  /**
+   * The saved-agents list, when one is being picked.
+   *
+   * Separate from `launcher` rather than a mode inside it, because they
+   * answer different questions -- "which of the setups I already built" and
+   * "what are this one's settings" -- and a single overlay that means both
+   * would have to guess which keys belong to which.
+   */
+  readonly savedAgents: SavedAgentsState | null;
   /**
    * True once `q` has been pressed with agents still running.
    *
@@ -145,6 +183,7 @@ export function baseState(now: number, patch: Partial<WatchViewState> = {}): Wat
     scroll: 0,
     compose: null,
     launcher: null,
+    savedAgents: null,
     confirmQuit: false,
     ...patch,
   };
@@ -411,6 +450,7 @@ function header(u: Ui, snap: WatchSnapshot, state: WatchViewState): string[] {
   const live = breathe(state.elapsed, 2000) > 0.45 ? u.ok(u.g.ok) : u.muted(u.g.ok);
 
   const bits: string[] = [
+    u.accent(state.projectName ?? 'workspace'),
     `${live} ${u.muted('live')}`,
     `${u.accent(String(s.agents.length))} ${u.muted(s.agents.length === 1 ? 'agent' : 'agents')}`,
     `${u.ok(String(s.heldScopes.length))} ${u.muted('held')}`,
@@ -666,7 +706,9 @@ function activityBlock(u: Ui, snap: WatchSnapshot, state: WatchViewState, limit:
 }
 
 const HELP: ReadonlyArray<readonly [string, string]> = Object.freeze([
-  ['n', 'launch an agent here'],
+  ['P', 'start a project: brief -> orchestrator -> default fleet'],
+  ['n', 'add an Avise role or custom agent'],
+  ['s', 'open saved provider setups from the agent menu'],
   ['1 - 9', 'open that agent'],
   ['Tab', 'next agent'],
   ['i / Enter', 'send it a prompt'],
@@ -735,6 +777,7 @@ function footer(u: Ui, state: WatchViewState): string[] {
       ]
     : [
         `${u.bold('n')}${u.muted(' new agent')}`,
+        `${u.bold('P')}${u.muted(' new project')}`,
         `${u.bold('i')}${u.muted(' prompt')}`,
         `${u.bold('1-9')}${u.muted(' open')}`,
         `${u.bold(sel)}${u.muted(' select')}`,
@@ -775,6 +818,11 @@ export function frame(
   // because it is modal in the strongest sense: a keystroke while it is
   // open is being typed into a prompt, and a frame that drew the board
   // underneath would invite the user to read it and act on it.
+  if (state.savedAgents !== null) {
+    const body = savedAgentsPanel(u, state.savedAgents);
+    return fit([...header(u, snap, state), ...pad1(body)], footer(u, state), height);
+  }
+
   if (state.launcher !== null) {
     const body = launcherPanel(u, state.launcher);
     return fit(
@@ -936,16 +984,33 @@ export function stillFrame(
   snap: WatchSnapshot,
   now: number,
   fleet: FleetSnapshot = EMPTY_FLEET,
+  projectName?: string,
 ): string[] {
-  return frame(u, snap, baseState(now, { showPets: false }), 28, fleet);
+  return frame(u, snap, baseState(now, { showPets: false, projectName }), 28, fleet);
 }
 
-function readSnapshot(ledger: Ledger): WatchSnapshot {
+function readSnapshot(ledger: Ledger, visibleAgentIds?: ReadonlySet<string>): WatchSnapshot {
   // Expire first: a view that shows a lapsed lease as held is lying, and the
   // expiry sweep is what the tools do on every call anyway.
   ledger.expireStaleLeases();
-  const status = ledger.status();
-  const events = ledger.events(0).slice(-40);
+  const raw = ledger.status();
+  const status = visibleAgentIds === undefined
+    ? raw
+    : {
+        ...raw,
+        agents: raw.agents.filter((agent) => visibleAgentIds.has(agent.id)),
+        openIntents: raw.openIntents.filter((intent) => visibleAgentIds.has(intent.agentId)),
+        heldScopes: raw.heldScopes.filter((scope) => visibleAgentIds.has(scope.agentId)),
+        expiringSoon: raw.expiringSoon.filter((scope) => visibleAgentIds.has(scope.agentId)),
+        openConflicts: raw.openConflicts.filter(
+          (conflict) =>
+            visibleAgentIds.has(conflict.incomingAgentId) && visibleAgentIds.has(conflict.holderAgentId),
+        ),
+      };
+  const events = ledger
+    .events(0)
+    .filter((event) => visibleAgentIds === undefined || event.actor === 'human' || visibleAgentIds.has(event.actor))
+    .slice(-40);
   const lastDoneAt = new Map<string, number>();
   for (const e of events) {
     if (e.type === 'intent.done') lastDoneAt.set(e.actor, e.at);
@@ -966,6 +1031,12 @@ export interface RunWatchOptions {
   readonly cwd?: string;
   /** Handed to launched agents so they get avise's own MCP tools. */
   readonly mcpConfig?: string | null;
+  /** Human-readable project identity for the header and terminal title. */
+  readonly projectName?: string;
+  /** Open directly into the project brief flow. */
+  readonly projectPage?: boolean;
+  /** Sidecar roster containing only agents belonging to this project. */
+  readonly projectRosterPath?: string;
   /** Launch an agent as soon as the view opens. This is `avise run`. */
   readonly launch?: {
     readonly recipeId?: string;
@@ -975,7 +1046,36 @@ export interface RunWatchOptions {
     readonly trust: Trust;
     readonly auth?: Auth;
     readonly model?: string | null;
+    /** Remember this launch as a reusable setup under this name. */
+    readonly saveAs?: string;
+    /**
+     * The id of the saved setup this launch came from, to record the use.
+     *
+     * Separate from `saveAs` because they are different acts. `saveAs`
+     * writes the settings down; this only notes that the setup was used.
+     * Conflating them would mean `--as backend --model sonnet` quietly
+     * rewrote the saved model, turning a one-off override into a permanent
+     * edit nobody asked for.
+     */
+    readonly fromSetupId?: string;
   };
+}
+
+function loadProjectRoster(path: string | undefined): Set<string> | undefined {
+  if (path === undefined || !existsSync(path)) return path === undefined ? undefined : new Set<string>();
+  try {
+    const raw: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Array.isArray(raw)) return new Set<string>();
+    return new Set(raw.filter((id): id is string => typeof id === 'string' && id !== ''));
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function saveProjectRoster(path: string | undefined, ids: ReadonlySet<string>): void {
+  if (path === undefined) return;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify([...ids].sort(), null, 2)}\n`, 'utf8');
 }
 
 /**
@@ -991,6 +1091,7 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
   const frameMs = opts.frameMs ?? 90;
   const pollMs = opts.pollMs ?? 400;
   const cwd = opts.cwd ?? process.cwd();
+  const projectAgentIds = loadProjectRoster(opts.projectRosterPath);
 
   const caps = stdoutCapabilities();
   let theme: Theme = resolveTheme(opts.theme ?? process.env['AVISE_THEME']);
@@ -1004,7 +1105,7 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
   // terminal would make the feature unavailable precisely where it is most
   // useful. The non-interactive path below runs the agent and prints the
   // transcript instead of drawing frames.
-  let snap = readSnapshot(ledger);
+  let snap = readSnapshot(ledger, projectAgentIds);
   const { available, hint } = describeAvailable();
 
   let dirty = true;
@@ -1043,6 +1144,30 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     return authWarning(chosen.recipe, req.auth ?? 'inherit');
   };
 
+  // ------------------------------------------------------------ saved setups
+  //
+  // Declared above `launch`, which writes to it. Order matters here in a way
+  // the type checker cannot see: these are `const`, so a reference from a
+  // closure that runs before this line is a ReferenceError at runtime and
+  // nothing at build time -- and the path that would hit it first is
+  // `avise run --save-as` in a pipe, which has no screen to report it on.
+  const profileFile = profilesPath(join(cwd, '.avise'));
+  let profiles: AgentProfile[] = loadProfiles(profileFile);
+
+  /**
+   * Persist the list, and hand back the reason if the disk refuses.
+   *
+   * Returns rather than reports, because its two callers have different
+   * places to put a message: the live view has a flash line, and the
+   * non-interactive path has stderr. Reaching for `flash` from here would
+   * also tie this to the live view, which is exactly the coupling that put
+   * the declaration in the wrong place to begin with.
+   */
+  const persistProfiles = (next: AgentProfile[]): string | null => {
+    profiles = next;
+    return saveProfiles(profileFile, profiles);
+  };
+
   const launch = (req: {
     recipeId?: string;
     command?: string;
@@ -1051,6 +1176,9 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     trust: Trust;
     auth?: Auth;
     model?: string | null;
+    saveAs?: string;
+    fromSetupId?: string;
+    roleId?: AgentRoleId;
   }): string | null => {
     let recipe: Recipe | null = null;
     let bin: string | null = null;
@@ -1090,13 +1218,14 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
       );
     }
 
+    const role = req.roleId === undefined ? null : builtInAgentRole(req.roleId);
     const result = fleet.spawn({
       recipe,
       bin,
       trust: req.trust,
       auth: req.auth ?? 'inherit',
       model: req.model ?? null,
-      prompt: req.prompt,
+      prompt: role === null ? req.prompt : `${role.prompt}\n\nProject brief / task:\n${req.prompt}`,
     });
     if (!result.ok) return result.error;
     const session = result.session;
@@ -1109,7 +1238,8 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     try {
       ledger.appendEvent(session.name, 'process.started', {
         handle: session.handle,
-        agent: recipe.label,
+        agent: role?.label ?? recipe.label,
+        role: role?.id ?? null,
         trust: req.trust,
         model: req.model ?? null,
         cwd,
@@ -1117,13 +1247,42 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     } catch {
       // A failed audit write must not stop a launch that already happened.
     }
+
+    // Remembered only once the process is actually up. A setup saved for a
+    // launch that failed is a row in the list that has never worked, and
+    // the list is read as "things I have run before".
+    const saveAs = req.saveAs?.trim() ?? '';
+    if (saveAs !== '') {
+      const failed = persistProfiles(
+        rememberProfile(profiles, {
+          name: saveAs,
+          recipeId: recipe.id === 'custom' ? null : recipe.id,
+          command: recipe.id === 'custom' ? (req.command ?? null) : null,
+          model: req.model ?? null,
+          trust: req.trust,
+          auth: req.auth ?? 'inherit',
+          note: noteFromPrompt(req.prompt),
+        }),
+      );
+      // The agent is already running, so this is a warning about the
+      // bookmark, not a failed launch. Saying nothing would leave someone
+      // expecting a setup that is not there.
+      if (failed !== null) pendingNotice = { text: failed, level: 'warn' };
+    } else if (req.fromSetupId !== undefined) {
+      // Used, not changed: the list is ordered by what you reach for most,
+      // and a setup launched from the shell is reached for just as much as
+      // one launched from the panel.
+      persistProfiles(touchProfile(profiles, req.fromSetupId));
+    }
     return null;
   };
 
   // -------------------------------------------------- the non-interactive path
   if (!canRunLive(caps)) {
     if (opts.launch === undefined) {
-      process.stdout.write(stillFrame(u, snap, Date.now(), projectFleet(fleet)).join('\n') + '\n');
+      process.stdout.write(
+        stillFrame(u, snap, Date.now(), projectFleet(fleet), opts.projectName ?? basename(cwd)).join('\n') + '\n',
+      );
       return;
     }
     const err = launch(opts.launch);
@@ -1139,6 +1298,7 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
   const screen = new Screen();
   const started = Date.now();
   let state: WatchViewState = baseState(started, {
+    projectName: opts.projectName ?? basename(cwd),
     selected: snap.status.openConflicts.length > 0 ? 0 : -1,
   });
   let flashUntil = 0;
@@ -1147,9 +1307,101 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
   const editor = new LineEditor();
   /** Which agent the composer is addressed to. */
   let composeTarget: string | null = null;
-  /** The launcher's own fields. */
+  /**
+   * The launcher's own fields.
+   *
+   * Held here rather than in `WatchViewState` for the same reason the
+   * composer's text is: the frame is a pure function of its state, and a
+   * caret that lives in the state object has to be copied on every
+   * keystroke. These are the source; `syncOverlays` projects them.
+   */
   let launchRecipe = 0;
   let launchTrust: Trust = 'edits';
+  let launchAuth: Auth = 'inherit';
+  let launchField: LaunchField = 'prompt';
+  /**
+   * One editor per text field.
+   *
+   * `editor` stays the prompt's, so the launcher and the composer share a
+   * prompt history -- re-sending something you typed at another agent is a
+   * normal thing to want. The other three are their own, because a model
+   * name has no business in a prompt history.
+   */
+  const modelEditor = new LineEditor();
+  const commandEditor = new LineEditor();
+  const saveEditor = new LineEditor();
+
+  /** Which saved setup the list has selected; the last row is "new agent". */
+  let savedCursor = 0;
+  let launcherMode: 'agent' | 'project' = 'agent';
+  let launchProvider = 0;
+
+  /**
+   * What the launcher offers, with "a command of your own" last.
+   *
+   * The custom entry is always there, including when nothing is installed,
+   * because it is the answer to "any other AI agent": anything that reads a
+   * prompt on stdin can be driven from this view, and an agent avise has no
+   * recipe for is still an agent.
+   */
+  const providerOptions: LauncherProvider[] = available.map((a) => ({
+    id: a.recipe.id,
+    label: a.recipe.label,
+    modelHints: a.recipe.modelHints,
+    canUseSubscription: a.recipe.subscriptionLogin !== null,
+  }));
+  const selectedProvider = (): (typeof available)[number] | null => available[launchProvider] ?? null;
+  const launchOptions: LauncherOption[] = [
+    ...BUILT_IN_AGENT_ROLES.map((role) => ({
+      id: role.id,
+      label: role.label,
+      fidelity: role.description,
+      custom: false,
+      canUseSubscription: true,
+      modelHints: [],
+      roleId: role.id,
+    })),
+    {
+      id: '',
+      label: 'a command of your own',
+      fidelity: 'plain: output verbatim, one turn per run',
+      custom: true,
+      canUseSubscription: false,
+      modelHints: [] as readonly string[],
+    },
+  ];
+
+  const chosenOption = (): (typeof launchOptions)[number] =>
+    launchOptions[Math.max(0, Math.min(launchOptions.length - 1, launchRecipe))] as (typeof launchOptions)[number];
+
+  /**
+   * What the credential setting will actually do, here, now.
+   *
+   * Three different sentences, because there are three different situations
+   * and the useless one is the generic sentence that covers all of them.
+   * The one that matters is the middle case: `inherit` with an API key in
+   * the environment is the setup that bills an account nobody meant to bill
+   * and dies on "Invalid API key" when the key has expired, and it is
+   * invisible unless something says so at the moment of launching.
+   */
+  const authNoteFor = (): string | null => {
+    const option = chosenOption();
+    if (option.custom) {
+      return 'avise does not know which variables override a custom command\'s login, so it changes nothing. Unset them yourself.';
+    }
+    const recipe = selectedProvider()?.recipe ?? null;
+    if (recipe === null) return null;
+    if (launchAuth === 'subscription') {
+      const login = recipe.subscriptionLogin;
+      const cleared = overridingAuthVars(recipe);
+      const head =
+        cleared.length > 0
+          ? `ignores ${cleared.join(', ')} for this run; ${login?.loginHint ?? 'use the agent\'s own login'}`
+          : `uses ${recipe.label}'s own login (${login?.loginHint ?? 'log in first'})`;
+      return login?.blindSpot != null ? `${head}. Note: ${login.blindSpot}.` : head;
+    }
+    return authWarning(recipe, launchAuth) ?? describeAuth(launchAuth);
+  };
 
   let done!: () => void;
   const finished = new Promise<void>((resolve) => {
@@ -1195,21 +1447,68 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
 
     if (state.launcher !== null) {
+      const w = Math.max(12, u.width - 20);
       state = {
         ...state,
         launcher: {
-          options: available.map((a) => ({
-            id: a.recipe.id,
-            label: a.recipe.label,
-            fidelity: a.recipe.fidelity,
-          })),
+          options: launchOptions,
+          providers: providerOptions,
+          providerSelected: launchProvider,
           selected: launchRecipe,
+          field: launchField,
           trust: launchTrust,
-          prompt: editor.view(Math.max(12, u.width - 12)),
+          auth: launchAuth,
+          model: modelEditor.view(w),
+          command: commandEditor.view(w),
+          prompt: editor.view(w),
+          save: saveEditor.view(w),
+          authNote: authNoteFor(),
+          saved: profiles.length,
           hint,
+          mode: launcherMode,
         },
       };
     }
+
+    if (state.savedAgents !== null) {
+      state = { ...state, savedAgents: savedAgentsView() };
+    }
+  };
+
+  /**
+   * The saved list, flattened for drawing, with "new agent" pinned last.
+   *
+   * `missing` is resolved against what is installed *now* rather than
+   * against what was installed when the setup was saved, because that is
+   * the question being asked: a setup is offered to be launched, and one
+   * naming an agent that is not here would fail at the moment of Enter with
+   * nothing on screen having warned about it.
+   */
+  const savedAgentsView = (): SavedAgentsState => {
+    const now = Date.now();
+    const rows = profiles.map((profile) => {
+      const installed =
+        profile.command !== null ||
+        available.some((a) => a.recipe.id === profile.recipeId);
+      const uses = `${profile.uses} launch${profile.uses === 1 ? '' : 'es'}`;
+      return {
+        id: profile.id,
+        name: profile.name,
+        detail: describeProfile(profile, (id) => recipeById(id)?.label ?? null),
+        note: profile.note,
+        used: `${uses} ${u.g.bullet} last used ${formatDuration(Math.max(0, now - profile.lastUsedAt))} ago`,
+        missing: !installed,
+      };
+    });
+    rows.push({
+      id: '',
+      name: `${u.caps.unicode ? '+' : '+'} a new agent${u.caps.unicode ? '\u2026' : '...'}`,
+      detail: '',
+      note: null,
+      used: '',
+      missing: false,
+    });
+    return { rows, selected: Math.max(0, Math.min(rows.length - 1, savedCursor)) };
   };
 
   const openCompose = (card: AgentCard | null): void => {
@@ -1231,20 +1530,145 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     dirty = true;
   };
 
-  const openLauncher = (): void => {
+  /**
+   * Open the launcher, optionally filled in from a saved setup.
+   *
+   * The prompt is always empty, even when a setup is reused. A saved setup
+   * is a configuration, not a recorded instruction: re-sending last week's
+   * prompt at a repository that has moved on is how an agent confidently
+   * undoes work, and no keystroke should be one Enter away from it.
+   */
+  const openLauncher = (from: AgentProfile | null = null, mode: 'agent' | 'project' = 'agent'): void => {
     editor.clear();
+    modelEditor.clear();
+    commandEditor.clear();
+    saveEditor.clear();
     launchRecipe = 0;
-    state = { ...state, launcher: {} as LauncherState, compose: null, confirmQuit: false };
+    launchTrust = 'edits';
+    launchAuth = 'inherit';
+    launchField = 'prompt';
+    launcherMode = mode;
+    launchProvider = 0;
+
+    if (from !== null) {
+      if (from.command !== null) {
+        launchRecipe = launchOptions.findIndex((o) => o.custom);
+        commandEditor.set(from.command);
+      } else {
+        const at = available.findIndex((a) => a.recipe.id === from.recipeId);
+        if (at >= 0) launchProvider = at;
+        if (from.model !== null) modelEditor.set(from.model);
+      }
+      launchTrust = from.trust;
+      launchAuth = from.auth;
+      saveEditor.set(from.name);
+    }
+
+    state = {
+      ...state,
+      launcher: {} as LauncherState,
+      savedAgents: null,
+      compose: null,
+      confirmQuit: false,
+    };
     composeTarget = null;
     syncOverlays();
     dirty = true;
   };
 
+  const startProject = (brief: string): string | null => {
+    const provider = selectedProvider();
+    if (provider === null) return hint ?? 'Install Codex, Claude Code, or another supported agent CLI first.';
+    const lower = brief.toLowerCase();
+    const roles = projectRoles({
+      frontend: /frontend|website|web app|ui|design|landing page|react|next\.js/.test(lower),
+      backend: /backend|api|server|database|auth|payments|queue/.test(lower),
+    });
+    ledger.setMission({
+      goal: brief,
+      constraints: ['All implementation changes must be declared and claimed through Avise.'],
+      nonGoals: ['Unrelated refactors and unapproved production changes.'],
+      author: 'orchestrator',
+    });
+    for (const role of roles) {
+      const err = launch({
+        recipeId: provider.recipe.id,
+        roleId: role.id,
+        prompt: brief,
+        trust: role.defaultTrust,
+        auth: launchAuth,
+      });
+      if (err !== null) return `${role.label}: ${err}`;
+    }
+    return null;
+  };
+
   const closeLauncher = (): void => {
     editor.clear();
+    modelEditor.clear();
+    commandEditor.clear();
+    saveEditor.clear();
     state = { ...state, launcher: null };
     dirty = true;
   };
+
+  const openSavedAgents = (): void => {
+    if (profiles.length === 0) {
+      openLauncher();
+      return;
+    }
+    savedCursor = 0;
+    state = {
+      ...state,
+      savedAgents: savedAgentsView(),
+      launcher: null,
+      compose: null,
+      confirmQuit: false,
+    };
+    composeTarget = null;
+    dirty = true;
+  };
+
+  const closeSavedAgents = (): void => {
+    state = { ...state, savedAgents: null };
+    dirty = true;
+  };
+
+  const openProjectTab = (): boolean => {
+    if (process.platform !== 'win32') return false;
+    // findOnPath applies PATHEXT itself; passing `wt.exe` would make it look
+    // for `wt.exe.exe` and silently force the same-tab fallback.
+    const wt = findOnPath('wt');
+    if (wt === null || process.argv[1] === undefined) return false;
+    const projectDir = join(cwd, '.avise', 'projects', `new-${Date.now()}`);
+    const projectDb = join(projectDir, 'ledger.db');
+    mkdirSync(projectDir, { recursive: true });
+    const child = spawn(
+      wt,
+      [
+        'new-tab',
+        '--title',
+        'Avise · new project',
+        '--startingDirectory',
+        cwd,
+        '--',
+        process.execPath,
+        process.argv[1],
+        'watch',
+        '--project-page',
+        '--project-name',
+        'new project',
+        '--db',
+        projectDb,
+      ],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.unref();
+    return true;
+  };
+
+  if (opts.projectPage) openLauncher(null, 'project');
+
 
   const focusAgent = (index: number, open: boolean): void => {
     const list = cards();
@@ -1272,7 +1696,7 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
     try {
       ledger.resolveConflict(c.id, decision, 'human');
-      snap = readSnapshot(ledger);
+      snap = readSnapshot(ledger, projectAgentIds);
       const max = snap.status.openConflicts.length - 1;
       state = { ...state, selected: Math.min(state.selected, max) };
       flash(
@@ -1336,71 +1760,267 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
    * somebody typed the word "quick".
    */
   screen.onKey((k: Key) => {
+    // 0. The saved-agents list. Above the launcher because it is what
+    //    opens the launcher, and because its keys are a strict subset.
+    if (state.savedAgents !== null) {
+      const rows = state.savedAgents.rows;
+      if (k.name === 'escape' || k.name === 'ctrl-c' || (k.name === 'char' && k.ch === 'q')) {
+        closeSavedAgents();
+        return;
+      }
+      if (k.name === 'up' || (k.name === 'char' && k.ch === 'k')) {
+        savedCursor = (savedCursor - 1 + rows.length) % rows.length;
+        syncOverlays();
+        dirty = true;
+        return;
+      }
+      if (k.name === 'down' || k.name === 'tab' || (k.name === 'char' && k.ch === 'j')) {
+        savedCursor = (savedCursor + 1) % rows.length;
+        syncOverlays();
+        dirty = true;
+        return;
+      }
+      if (k.name === 'char' && k.ch === 'd') {
+        const row = rows[savedCursor];
+        if (row === undefined || row.id === '') return;
+        const failed = persistProfiles(forgetProfile(profiles, row.id));
+        if (failed !== null) flash(failed, 'error');
+        if (profiles.length === 0) {
+          closeSavedAgents();
+          openLauncher();
+          flash(`Forgot "${row.name}".`, 'ok');
+          return;
+        }
+        savedCursor = Math.min(savedCursor, profiles.length);
+        syncOverlays();
+        flash(`Forgot "${row.name}".`, 'ok');
+        return;
+      }
+      if (k.name === 'enter') {
+        const row = rows[savedCursor];
+        const profile = row === undefined || row.id === '' ? null : findProfile(profiles, row.id);
+        closeSavedAgents();
+        openLauncher(profile);
+        return;
+      }
+      return;
+    }
+
     // 1. The launcher owns the keyboard, except for the keys that are its
     //    own controls.
     if (state.launcher !== null) {
-      if (k.name === 'escape') {
+      // Ctrl-C closes the panel rather than the view, the way Escape does.
+      // Nothing here is worth quitting over, and a key that kills three
+      // running agents must not be one a half-filled form can reach.
+      if (k.name === 'escape' || k.name === 'ctrl-c') {
         closeLauncher();
         return;
       }
-      if (available.length === 0) {
+      if (launchOptions.length === 0) {
         // Nothing to launch: any key closes it. Leaving it open with a field
         // that cannot do anything is a dead end.
         closeLauncher();
         return;
       }
-      if (k.name === 'up') {
-        launchRecipe = (launchRecipe - 1 + available.length) % available.length;
+
+      const fields = launchFields({ options: launchOptions, selected: launchRecipe, providers: providerOptions });
+      // A field can leave the cycle underneath the cursor -- switching to a
+      // custom command retires `model` -- so the cursor is re-seated rather
+      // than trusted.
+      if (!fields.includes(launchField)) launchField = 'prompt';
+      const textField =
+        launchField === 'model' ||
+        launchField === 'command' ||
+        launchField === 'prompt' ||
+        launchField === 'save';
+      const activeEditor =
+        launchField === 'model'
+          ? modelEditor
+          : launchField === 'command'
+            ? commandEditor
+            : launchField === 'save'
+              ? saveEditor
+              : editor;
+
+      const moveField = (delta: number): void => {
+        const at = fields.indexOf(launchField);
+        launchField = fields[(at + delta + fields.length) % fields.length] as LaunchField;
+        syncOverlays();
+        dirty = true;
+      };
+
+      if (k.name === 'tab') {
+        moveField(1);
+        return;
+      }
+      // Up and down walk the fields, including inside a text field: in a
+      // form this tall, arrows that mean "history" in one row and "move"
+      // in the next are arrows nobody can use. The exception is the agent
+      // row, where all four arrows change the agent -- it is a horizontal
+      // control with no caret to move, so there is nothing else for them
+      // to mean, and Tab still leaves it.
+      if (k.name === 'up' && launchField !== 'agent') {
+        moveField(-1);
+        return;
+      }
+      if (k.name === 'down' && launchField !== 'agent') {
+        moveField(1);
+        return;
+      }
+
+      if (k.name === 'left' || k.name === 'right' || (k.name === 'up' || k.name === 'down')) {
+        const delta = k.name === 'left' || k.name === 'up' ? -1 : 1;
+        if (launchField === 'agent') {
+          launchRecipe = (launchRecipe + delta + launchOptions.length) % launchOptions.length;
+          // A custom command cannot be told to use a subscription, so the
+          // setting is reset rather than left reading as something it is
+          // not. Refusing to honour it silently is the one option that is
+          // worse than both.
+          if (chosenOption().custom && launchAuth === 'subscription') launchAuth = 'inherit';
+          syncOverlays();
+          dirty = true;
+          return;
+        }
+        if (launchField === 'provider') {
+          if (providerOptions.length > 0) {
+            launchProvider = (launchProvider + delta + providerOptions.length) % providerOptions.length;
+            modelEditor.clear();
+            launchAuth = 'inherit';
+          }
+          syncOverlays();
+          dirty = true;
+          return;
+        }
+        if (launchField === 'trust') {
+          const at = TRUST_LEVELS.indexOf(launchTrust);
+          launchTrust = TRUST_LEVELS[
+            (at + delta + TRUST_LEVELS.length) % TRUST_LEVELS.length
+          ] as Trust;
+          syncOverlays();
+          dirty = true;
+          return;
+        }
+        if (launchField === 'auth') {
+          if (chosenOption().custom) {
+            flash(
+              'avise does not know which variables override a custom command\'s login, ' +
+                'so it will not pretend to change it.',
+              'warn',
+            );
+            return;
+          }
+          const at = AUTH_MODES.indexOf(launchAuth);
+          launchAuth = AUTH_MODES[(at + delta + AUTH_MODES.length) % AUTH_MODES.length] as Auth;
+          syncOverlays();
+          dirty = true;
+          return;
+        }
+        // A text field: the arrows are the caret's.
+        activeEditor.handle(k);
         syncOverlays();
         dirty = true;
         return;
       }
-      if (k.name === 'down') {
-        launchRecipe = (launchRecipe + 1) % available.length;
-        syncOverlays();
-        dirty = true;
+
+      // `s` opens the saved list, but only from a field where it is not a
+      // letter somebody is typing.
+      if (!textField && k.name === 'char' && k.ch === 's' && profiles.length > 0) {
+        closeLauncher();
+        openSavedAgents();
         return;
       }
-      if (k.name === 'left' || k.name === 'right' || k.name === 'tab') {
-        const at = TRUST_LEVELS.indexOf(launchTrust);
-        const delta = k.name === 'left' ? -1 : 1;
-        launchTrust = TRUST_LEVELS[
-          (at + delta + TRUST_LEVELS.length) % TRUST_LEVELS.length
-        ] as Trust;
-        syncOverlays();
-        dirty = true;
-        return;
-      }
+
       if (k.name === 'enter') {
-        const prompt = editor.commit();
+        const option = chosenOption();
+        const prompt = editor.value;
         if (prompt.trim() === '') {
+          launchField = 'prompt';
           flash('Give the agent something to do first.', 'warn');
           syncOverlays();
+          dirty = true;
           return;
         }
-        const chosen = available[launchRecipe];
+        const command = commandEditor.value.trim();
+        if (option.custom && command === '') {
+          launchField = 'command';
+          flash('Name the command to run, e.g. "node ./my-agent.mjs".', 'warn');
+          syncOverlays();
+          dirty = true;
+          return;
+        }
+        const model = modelEditor.value.trim();
+        if (launcherMode === 'project') {
+          const projectError = startProject(prompt);
+          if (projectError !== null) {
+            flash(projectError, 'error');
+            syncOverlays();
+            dirty = true;
+            return;
+          }
+          editor.commit();
+          closeLauncher();
+          focusAgent(0, true);
+          flash(`Project started with ${projectRoles({
+            frontend: /frontend|website|web app|ui|design|landing page|react|next\.js/i.test(prompt),
+            backend: /backend|api|server|database|auth|payments|queue/i.test(prompt),
+          }).length} coordinated roles.`, 'ok');
+          return;
+        }
+
         const err = launch({
-          ...(chosen !== undefined ? { recipeId: chosen.recipe.id } : {}),
+          ...(option.custom
+            ? { command }
+            : { recipeId: selectedProvider()?.recipe.id }),
+          ...(option.roleId !== undefined ? { roleId: option.roleId } : {}),
           prompt,
           trust: launchTrust,
+          auth: launchAuth,
+          ...(model !== '' ? { model } : {}),
         });
-        closeLauncher();
         if (err !== null) {
+          // The panel stays open with everything still in it: a failed
+          // launch is almost always one field away from a working one, and
+          // retyping the prompt to fix a model name is a tax.
           flash(err, 'error');
+          syncOverlays();
+          dirty = true;
           return;
         }
+
+        const saveName = saveEditor.value.trim();
+        if (saveName !== '') {
+          const failed = persistProfiles(
+            rememberProfile(profiles, {
+              name: saveName,
+              recipeId: option.custom ? null : (selectedProvider()?.recipe.id ?? null),
+              command: option.custom ? command : null,
+              model: model === '' ? null : model,
+              trust: launchTrust,
+              auth: launchAuth,
+              note: noteFromPrompt(prompt),
+            }),
+          );
+          if (failed !== null) flash(failed, 'error');
+        }
+
+        editor.commit();
+        closeLauncher();
         // Straight into the new agent's pane. The thing a person wants to see
         // after launching an agent is the agent.
         focusAgent(fleet.size - 1, true);
+        const saved = saveName === '' ? '' : ` Saved as "${saveName}".`;
         flash(
-          `Launched ${chosen?.recipe.label ?? 'agent'} with trust: ${launchTrust}.`,
+          `Launched ${option.label} with trust: ${launchTrust}, auth: ${launchAuth}.${saved}`,
           launchTrust === 'all' ? 'warn' : 'ok',
         );
         return;
       }
-      editor.handle(k);
-      syncOverlays();
-      dirty = true;
+
+      if (textField) {
+        activeEditor.handle(k);
+        syncOverlays();
+        dirty = true;
+      }
       return;
     }
 
@@ -1476,6 +2096,18 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
     if (k.name === 'char' && k.ch === 'n') {
       openLauncher();
+      return;
+    }
+    if (k.name === 'char' && k.ch === 'N') {
+      openSavedAgents();
+      return;
+    }
+    if (k.name === 'char' && k.ch === 'P') {
+      if (openProjectTab()) {
+        flash('Opened a separate project tab.', 'ok');
+      } else {
+        openLauncher(null, 'project');
+      }
       return;
     }
     if (k.name === 'char' && (k.ch === 'i' || k.ch === 'c')) {
@@ -1597,6 +2229,10 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
     }
 
     // 8. Everything else.
+    if (k.name === 'char' && k.ch === 'P') {
+      openLauncher(null, 'project');
+      return;
+    }
     if (k.name === 'char' && k.ch === 'p') {
       state = { ...state, showPets: !state.showPets };
       dirty = true;
@@ -1607,7 +2243,7 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
       state = { ...state, showMission: true };
       dirty = true;
     } else if (k.name === 'char' && k.ch === 'r') {
-      snap = readSnapshot(ledger);
+      snap = readSnapshot(ledger, projectAgentIds);
       flash('Reread the ledger.', 'ok');
     } else if (k.name === 'char' && k.ch === 't') {
       const names = themeNames();
@@ -1656,8 +2292,27 @@ export async function runWatch(opts: RunWatchOptions): Promise<void> {
 
   tick = setInterval(draw, frameMs);
   poll = setInterval(() => {
-    snap = readSnapshot(ledger);
     fleet.reconcile(ledger);
+    if (projectAgentIds !== undefined) {
+      let changed = false;
+      const diskRoster = loadProjectRoster(opts.projectRosterPath);
+      if (diskRoster !== undefined) {
+        for (const agentId of diskRoster) {
+          if (!projectAgentIds.has(agentId)) {
+            projectAgentIds.add(agentId);
+            changed = true;
+          }
+        }
+      }
+      for (const session of fleet.sessions()) {
+        if (session.ledgerAgentId !== null && !projectAgentIds.has(session.ledgerAgentId)) {
+          projectAgentIds.add(session.ledgerAgentId);
+          changed = true;
+        }
+      }
+      if (changed) saveProjectRoster(opts.projectRosterPath, projectAgentIds);
+    }
+    snap = readSnapshot(ledger, projectAgentIds);
     if (state.selected >= snap.status.openConflicts.length) {
       state = { ...state, selected: snap.status.openConflicts.length - 1 };
     }

@@ -33,9 +33,11 @@ auditable and benchmarkable.
 
 **Status:** pre-alpha. Establishing the CooperBench baseline.
 
-Works with any MCP agent — Claude Code, Codex, Cursor — and sits under
-orchestrators like Orca rather than replacing them. Why that flag is in the
-install command: [Requirements](#requirements).
+The MCP server has been removed: agents reach avise through a single unified
+platform, which is being built separately. What ships today is the referee, the
+ledger and the surfaces over them — `avise status / watch / pets / dash / run`,
+the VS Code extension and the hooks. Why that flag is in the install command:
+[Requirements](#requirements).
 
 ## Why
 
@@ -157,10 +159,11 @@ cd /path/to/your/repo
 avise init
 ```
 
-`init` detects the agents installed in the repo, merges an `avise` MCP server
-entry into each agent's config — backing the file up first and keeping every
-server already there — writes `AVISE.md`, and adds `.avise/` to `.gitignore`.
-It prints exactly what it changed, and running it twice changes nothing.
+`init` creates the ledger, writes `AVISE.md`, adds `.avise/` to `.gitignore`,
+and reports which agents are installed here. It writes nothing into an agent's
+own config: there is no MCP entry to merge any more, and an entry pointing at a
+server that no longer exists would be worse than none. It prints exactly what it
+changed, and running it twice changes nothing.
 
 Set the mission so agents know why the work exists:
 
@@ -178,13 +181,24 @@ avise watch     # the same, live, with a pet per agent
 avise doctor    # checks the install and says how to fix what is wrong
 ```
 
+`avise run` automatically starts a private local MCP bridge for the launched
+agent. You do not need to create `.mcp.json` or configure a server by hand.
+For a shared team ledger, run the same bridge in authenticated HTTP mode:
+
+```bash
+avise mcp --http --host 0.0.0.0 --port 7391 --token <team-token>
+```
+
+Team clients connect to `http://<host>:7391/mcp` with that bearer token. Put it
+behind TLS or a private network before exposing it beyond a trusted LAN.
+
 ## Running agents from avise
 
 Agents do not have to be started beside avise. They can be started *by* it:
 
 ```bash
 avise run "add retry handling to the payment client"
-avise agents                 # which agent CLIs are installed here
+avise agents                 # agent CLIs on PATH, and your saved setups
 avise run "..." --with codex --trust all
 ```
 
@@ -192,6 +206,96 @@ avise run "..." --with codex --trust all
 the live view with that agent in it. From there `i` sends it another prompt,
 `n` launches a second one, `x` stops a turn, and `1`-`9` switch between
 transcripts — so one terminal supervises the whole fleet.
+
+### Picking an agent: `n`
+
+`n` asks the five questions that decide what you are about to start, on one
+panel rather than down a wizard. Tab walks the fields, the arrows change a
+value, Enter launches:
+
+```
+╭─ launch an agent ───────────────────────────────────────────────────╮
+│     · 2 saved agents — press s to pick one                          │
+│     agent    [ Claude Code ]  Codex   a command of your own         │
+│              full: tool calls, costs and turn boundaries            │
+│   ❯ model    opus                                                   │
+│              try opus, sonnet, haiku — or any model name this agent │
+│              takes; blank uses its default                          │
+│     trust     read  [ edits ]  all                                  │
+│              · may edit files; refuses to run shell commands        │
+│     auth     [ inherit ]  subscription                              │
+│              ▲ ANTHROPIC_API_KEY is set, so Claude Code will use it │
+│              instead of your subscription login — and will bill it. │
+│     prompt   add retry handling to the payment client               │
+│     save as  name it to reuse this setup                            │
+╰─────────────────────────────────────────────────────────────────────╯
+```
+
+Two of those rows always carry their own prose, whatever you are standing on,
+because their cost lands somewhere other than this screen: what the trust
+level permits lands in your repository, and what the credential setting does
+lands on a bill. The credential warning is computed against *this*
+environment — it names the variable that is currently outranking your login,
+never its value.
+
+**a command of your own** is the third agent. Anything that reads a prompt on
+stdin can be driven from this view; avise shows its output verbatim and makes
+no claim to understand it. It is also the one case where `auth` is drawn as
+refused rather than offered — see below.
+
+### Setups you have saved
+
+Name a setup in the `save as` field and avise remembers the agent, the model,
+the trust level and the credential — never the prompt. `n` then opens that
+list first:
+
+```
+╭─ your agents ───────────────────────────────────────────────────────╮
+│   → backend refactorer                                              │
+│       Claude Code · opus · edits · subscription                     │
+│       "add retry handling to the payment client"                    │
+│       4 launches · last used 2h ago                                 │
+│     docs writer                                                     │
+│       ▲ Codex · default model · read · inherit                      │
+│       not on PATH here; install it or pick another                  │
+│     + a new agent…                                                  │
+╰─────────────────────────────────────────────────────────────────────╯
+```
+
+Enter fills the launcher in and puts the cursor on the prompt; it does not
+launch. A setup is a configuration, not a recorded instruction — re-sending
+last week's prompt at a repository that has moved on is how an agent
+confidently undoes work, and nothing should be one keystroke away from it.
+`d` forgets one.
+
+They live in `.avise/agents.json`, which is plain JSON you can edit by hand.
+`.avise/` is gitignored, so they are yours and this machine's rather than the
+repository's — copy the file in if you want a team to share them. A row avise
+cannot read — a trust level it does not define, an agent it cannot find — is
+dropped rather than obeyed, and the rest of the list still loads. From the
+shell, `--as` launches one and `--save-as` writes one:
+
+```bash
+avise run "..." --as "backend refactorer"
+avise run "..." --as "backend refactorer" --model sonnet
+avise run "..." --with codex --trust read --save-as "reviewer"
+```
+
+Anything you pass explicitly wins over the setup.
+
+For setup maintenance outside the full-screen launcher, use the dedicated
+CLI:
+
+```bash
+avise setups
+avise setups show "backend refactorer"
+avise setups rename "backend" "backend refactorer"
+avise setups remove "old reviewer"
+avise setups --json
+```
+
+The list is newest-use first. Names are case-insensitive; rename preserves the
+setup's stable id and launch history, and writes the JSON file atomically.
 
 Agents run headless, in the streaming structured mode they all provide, and
 avise parses that stream. So a pane shows **"Edit  src/payments/index.ts"**
@@ -328,6 +432,16 @@ operation they declared — `MO` for `MODIFY`, `!!` for blocked — with the hol
 and their intent on hover. The claim is next to the file, at the moment you are
 about to open it.
 
+**avise: Run an Agent Here…** asks the same questions the terminal launcher
+asks — which agent, which model, how much to trust it, which credential — and
+offers your saved setups first, so a setup answers all four in one pick. It
+reads them from `avise agents --json` rather than parsing
+`.avise/agents.json` itself: one parser for one file, because a second one is
+a second answer waiting to disagree on the screen where disagreeing means
+starting a process with authority you did not choose. The run itself opens in
+a terminal, since `avise run` is a full-screen view with a keyboard and a
+webview copy of it would be a worse one.
+
 It talks to `avise dash` over loopback rather than opening the ledger itself:
 the ledger needs Node 22.5+ and the editor picks its own Node, not yours.
 
@@ -404,48 +518,17 @@ git worktree add ../repo-b
 cd ../repo-b && avise init --db /abs/path/to/repo/.avise/ledger.db
 ```
 
-`avise doctor` warns when a config points at a different ledger than the one
-it is inspecting.
+`avise doctor` reports the ledger it found, the mission, and whether `AVISE.md`
+is in place. It no longer inspects an agent's own config: avise does not write
+to one, and a check that reports on a file it does not write can only be wrong.
 
 ## Two agents on two machines
 
-A shared file no longer works, so the agents share a *relay* instead. One host
-runs the server over HTTP; it holds the only ledger.
-
-```bash
-# on the host that will hold the ledger
-avise-server --http --port 7391 --db /srv/avise/ledger.db
-# prints a join token once: that is what agents enrol with
-```
-
-Agents whose MCP client speaks the HTTP transport point at `http://host:7391/mcp`
-directly. Agents whose client can only launch a local command get the same
-relay over stdio:
-
-```bash
-avise mcp --relay http://host:7391 --token <join-token>
-```
-
-That is a proxy and nothing more. It keeps **no ledger and no cache**: every
-call is a round trip, because each one sits beside an LLM call that takes
-seconds and a cached "nobody holds this" is a licence to overwrite somebody. It
-has no clock of its own either — the relay times every lease, so a laptop whose
-clock is an hour out cannot talk itself into a write.
-
-**If the relay cannot be reached, the tools refuse.** They never report
-`clear`, because that word means *the referee checked and nobody holds this*,
-and an agent that reads it writes. Note that the pre-commit hook goes the other
-way and fails open: a commit must not be blocked by a broken referee, but a
-write must not be approved by one. The reasoning for both is in
-[decision 24](docs/decisions.md).
-
-A relay sees scope names, intent summaries and decisions. It never sees file
-contents, diffs or source code — see
-[the trust model](SECURITY.md#what-a-relay-can-see-and-what-it-cannot).
-
-Running one for a team, how agents join, and a worked two-host example:
-[`docs/cross-machine.md`](docs/cross-machine.md). `avise doctor --relay <url>
---token <tok>` checks reachability, the token and clock skew, each with the fix.
+Cross-machine coordination went with MCP: the relay served the eight tools over
+HTTP, and both halves of that — the transport and the tools it carried — are
+gone. Coordinating agents on separate machines is a job for the unified
+platform, which is where the transport now lives. On one machine, every agent
+sharing a working copy shares its ledger, and that path is unchanged.
 
 ## Layout
 
@@ -453,8 +536,8 @@ Running one for a team, how agents join, and a worked two-host example:
 |---|---|
 | `packages/core` | scope parsing, the conflict matrix, the evaluator, the formatter. **Pure** — no filesystem, network or database, enforced by a build check. |
 | `packages/ledger` | SQLite persistence: agents, intents, claims, conflicts, decisions, and an append-only event log. |
-| `packages/server` | the MCP server and its eight tools, over stdio and HTTP; the relay client, and the relay RPC surface it calls. |
-| `packages/cli` | `avise init / status / watch / dash / run / agents / guard / arbitrate / doctor / mission / mcp`, the themed terminal UI, and the agent supervisor. |
+| `packages/server` | the referee: the eight operations, the policy file, path resolution and the local backend. The MCP server and the relay that used to live here are gone; the name is wider than what it holds. |
+| `packages/cli` | `avise init / status / watch / pets / dash / run / agents / guard / arbitrate / doctor / mission`, the themed terminal UI, and the agent supervisor. |
 | `packages/dash` | the loopback web dashboard: a pure projection of the ledger, and a hardened `node:http` server for it. No framework, no bundler. |
 | `packages/vscode` | the VS Code extension. Fleet panel, status bar, and Explorer badges on held files. Not published to npm; packaged as a `.vsix`. |
 | `packages/hooks` | the opt-in PreToolUse and pre-commit hook templates. |
